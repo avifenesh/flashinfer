@@ -1690,7 +1690,10 @@ def test_sparse_gqa_uses_int64_for_high_physical_page_offsets(
 
 
 @pytest.mark.parametrize("use_gate", [False, True])
-def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(use_gate: bool) -> None:
+def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
+    use_gate: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from b12x.attention.paged import _selected_forward as sf
     from b12x.attention.paged._controls import paged_controls
 
@@ -1729,6 +1732,17 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(use_gate: bool) ->
     )
     scale = 1.0 / math.sqrt(head_dim)
 
+    compiled_targets: list[type] = []
+    orig_compile = sf.b12x_compile
+
+    def traced_compile(kernel, *args, **kwargs):
+        compiled_targets.append(type(kernel))
+        return orig_compile(kernel, *args, **kwargs)
+
+    monkeypatch.setattr(sf, "_KERNEL_CACHE", {})
+    monkeypatch.setattr(sf, "_WARMED", {})
+    monkeypatch.setattr(sf, "b12x_compile", traced_compile)
+
     out_bf16 = torch.empty_like(q)
     out_fp8 = torch.empty_like(q)
 
@@ -1749,6 +1763,32 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(use_gate: bool) ->
             kv_warps=2,
             output_gate=output_gate,
         )
+    assert compiled_targets == [sf._SelectedPositionPagedForwardKernel]
+
+    # A warm stock entry must not satisfy the capture guard for a cold FP8 key.
+    with paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}):
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            with pytest.raises(
+                RuntimeError,
+                match="must be compiled and warm-run before CUDA graph capture",
+            ):
+                sf.launch_selected_paged_gqa_direct(
+                    query=q,
+                    key_cache=k_cache,
+                    value_cache=v_cache,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    block_table=block_table,
+                    request_ids=request_ids,
+                    selected_positions=selected_positions,
+                    query_positions=query_positions,
+                    output=out_fp8,
+                    output_lse=None,
+                    softmax_scale=scale,
+                    kv_warps=2,
+                    output_gate=output_gate,
+                )
 
     with paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}):
         sf.launch_selected_paged_gqa_direct(
@@ -1767,6 +1807,10 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(use_gate: bool) ->
             kv_warps=2,
             output_gate=output_gate,
         )
+        assert compiled_targets == [
+            sf._SelectedPositionPagedForwardKernel,
+            sf._FP8SelectedPositionPagedForwardKernel,
+        ]
         graph = torch.cuda.CUDAGraph()
         out_replay = torch.empty_like(q)
         with torch.cuda.graph(graph):
@@ -1789,12 +1833,43 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(use_gate: bool) ->
         out_replay.fill_(float("nan"))
         graph.replay()
 
+        # Verify 2-byte misaligned BF16 queries take the scalar fallback cleanly.
+        q_unaligned_buf = torch.empty(
+            (q.numel() + 1,), dtype=torch.bfloat16, device=device
+        )
+        q_unaligned = q_unaligned_buf[1:].view_as(q)
+        q_unaligned.copy_(q)
+        assert q_unaligned.data_ptr() % 16 != 0
+        out_unaligned = torch.empty_like(q)
+        sf.launch_selected_paged_gqa_direct(
+            query=q_unaligned,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            block_table=block_table,
+            request_ids=request_ids,
+            selected_positions=selected_positions,
+            query_positions=query_positions,
+            output=out_unaligned,
+            output_lse=None,
+            softmax_scale=scale,
+            kv_warps=2,
+            output_gate=output_gate,
+        )
+
     torch.cuda.synchronize(device)
     torch.testing.assert_close(out_replay, out_fp8, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out_unaligned, out_fp8, rtol=0.0, atol=0.0)
     assert torch.count_nonzero(out_fp8[-1]) == 0
     live_ref = out_bf16[:-1].float().reshape(-1)
     live_fp8 = out_fp8[:-1].float().reshape(-1)
     cos = torch.nn.functional.cosine_similarity(
         live_ref.unsqueeze(0), live_fp8.unsqueeze(0)
     ).item()
+    rel_l2 = (
+        torch.linalg.vector_norm(live_fp8 - live_ref)
+        / torch.linalg.vector_norm(live_ref)
+    ).item()
     assert cos >= 0.999, f"expected cosine similarity >= 0.999, got {cos}"
+    assert rel_l2 <= 0.06, f"expected relative L2 error <= 0.06, got {rel_l2}"

@@ -440,18 +440,25 @@ class _FP8SelectedPositionPagedForwardKernel:
             q_head_abs = kv_head * Int32(self.heads_per_kv) + qh
             q_elem_base = (row.to(Int64) * Int64(self.q_heads) + q_head_abs.to(Int64)) * Int64(self.head_dim) + (qblk * Int32(32)).to(Int64)
             q_gaddr = _pointer_as_int64(query, q_elem_base)
-            for v in cutlass.range_constexpr(4):
-                w0, w1, w2, w3 = ld_global_nc_v4_u32(q_gaddr + Int64(v * 16))
-                f0, f1 = _fp8_bf2_to_f2(w0, Float32(1.0))
-                f2, f3 = _fp8_bf2_to_f2(w1, Float32(1.0))
-                f4, f5 = _fp8_bf2_to_f2(w2, Float32(1.0))
-                f6, f7 = _fp8_bf2_to_f2(w3, Float32(1.0))
-                q_vals[v * 8 + 0] = f0; q_vals[v * 8 + 1] = f1
-                q_vals[v * 8 + 2] = f2; q_vals[v * 8 + 3] = f3
-                q_vals[v * 8 + 4] = f4; q_vals[v * 8 + 5] = f5
-                q_vals[v * 8 + 6] = f6; q_vals[v * 8 + 7] = f7
-                for kk in cutlass.range_constexpr(8):
-                    val = q_vals[v * 8 + kk]
+            if (q_gaddr & Int64(15)) == Int64(0):
+                for v in cutlass.range_constexpr(4):
+                    w0, w1, w2, w3 = ld_global_nc_v4_u32(q_gaddr + Int64(v * 16))
+                    f0, f1 = _fp8_bf2_to_f2(w0, Float32(1.0))
+                    f2, f3 = _fp8_bf2_to_f2(w1, Float32(1.0))
+                    f4, f5 = _fp8_bf2_to_f2(w2, Float32(1.0))
+                    f6, f7 = _fp8_bf2_to_f2(w3, Float32(1.0))
+                    q_vals[v * 8 + 0] = f0; q_vals[v * 8 + 1] = f1
+                    q_vals[v * 8 + 2] = f2; q_vals[v * 8 + 3] = f3
+                    q_vals[v * 8 + 4] = f4; q_vals[v * 8 + 5] = f5
+                    q_vals[v * 8 + 6] = f6; q_vals[v * 8 + 7] = f7
+                    for kk in cutlass.range_constexpr(8):
+                        val = q_vals[v * 8 + kk]
+                        av = cutlass.select_(val >= Float32(0.0), val, -val)
+                        amax = cutlass.select_(av > amax, av, amax)
+            else:
+                for kk in cutlass.range_constexpr(32):
+                    val = Float32(query[q_elem_base + Int64(kk)])
+                    q_vals[kk] = val
                     av = cutlass.select_(val >= Float32(0.0), val, -val)
                     amax = cutlass.select_(av > amax, av, amax)
         else:
