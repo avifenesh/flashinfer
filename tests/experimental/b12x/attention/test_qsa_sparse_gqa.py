@@ -1715,6 +1715,13 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
     k_cache = (k_fp32 / k_descale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     v_cache = (v_fp32 / v_descale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
 
+    if use_gate:
+        padded = torch.empty(
+            (*v_cache.shape[:-1], head_dim + 16), dtype=v_cache.dtype, device=device
+        )
+        v_cache = padded[..., :head_dim].copy_(v_cache)
+        assert v_cache.stride() != k_cache.stride()
+
     block_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(1, -1)
     request_ids = torch.zeros((rows,), dtype=torch.int32, device=device)
     request_ids[-1] = -1  # verify padding row zeroes out cleanly
@@ -1813,26 +1820,29 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
         ]
         graph = torch.cuda.CUDAGraph()
         out_replay = torch.empty_like(q)
-        with torch.cuda.graph(graph):
-            sf.launch_selected_paged_gqa_direct(
-                query=q,
-                key_cache=k_cache,
-                value_cache=v_cache,
-                k_descale=k_descale,
-                v_descale=v_descale,
-                block_table=block_table,
-                request_ids=request_ids,
-                selected_positions=selected_positions,
-                query_positions=query_positions,
-                output=out_replay,
-                output_lse=None,
-                softmax_scale=scale,
-                # A fixed FP8 tile must reuse the warmed entry across warp hints.
-                kv_warps=4,
-                output_gate=output_gate,
-            )
-        out_replay.fill_(float("nan"))
-        graph.replay()
+        try:
+            with torch.cuda.graph(graph):
+                sf.launch_selected_paged_gqa_direct(
+                    query=q,
+                    key_cache=k_cache,
+                    value_cache=v_cache,
+                    k_descale=k_descale,
+                    v_descale=v_descale,
+                    block_table=block_table,
+                    request_ids=request_ids,
+                    selected_positions=selected_positions,
+                    query_positions=query_positions,
+                    output=out_replay,
+                    output_lse=None,
+                    softmax_scale=scale,
+                    # A fixed FP8 tile must reuse the warmed entry across warp hints.
+                    kv_warps=4,
+                    output_gate=output_gate,
+                )
+            out_replay.fill_(float("nan"))
+            graph.replay()
+        finally:
+            graph.reset()
 
         # Verify 2-byte misaligned BF16 queries take the scalar fallback cleanly.
         q_unaligned_buf = torch.empty(
