@@ -1827,7 +1827,8 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
                 output=out_replay,
                 output_lse=None,
                 softmax_scale=scale,
-                kv_warps=2,
+                # A fixed FP8 tile must reuse the warmed entry across warp hints.
+                kv_warps=4,
                 output_gate=output_gate,
             )
         out_replay.fill_(float("nan"))

@@ -2871,7 +2871,8 @@ def _cache_key(
         tuple(map(int, value_cache.stride()[:3])),
         bool(direct_output),
         eff_return_lse,
-        int(kv_warps),
+        # The FP8 kernel always processes 32 positions per tile.
+        2 if use_fp8_tc else int(kv_warps),
         int(selection_width),
         int(query.shape[-1]),
         int(selection_groups),
