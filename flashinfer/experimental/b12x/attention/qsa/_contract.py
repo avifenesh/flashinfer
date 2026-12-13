@@ -87,6 +87,7 @@ def _supports_chunk0_stripe(
     return (
         int(group_offset) == 0
         and int(dcp_size) == 1
+        # The stripe kernel only runs on full slices at the current row cap.
         and int(chunk_rows) >= 2048
         and int(group_count) >= 4096
     )
@@ -1005,10 +1006,17 @@ def _scratch_layout(
     )
     eligible_counts_nbytes = workspace_q_rows * torch.int32.itemsize
     merge_lengths_nbytes = workspace_q_rows * torch.int32.itemsize
+    # select() and groups_only expose every row. Only the merge buffers are temporary.
     topk_values_nbytes = (
-        workspace_q_rows * int(caps.group_budget) * torch.float32.itemsize
+        int(caps.max_q_rows) * int(caps.group_budget) * torch.float32.itemsize
     )
     topk_indices_nbytes = (
+        int(caps.max_q_rows) * int(caps.group_budget) * torch.int32.itemsize
+    )
+    topk_values_b_nbytes = (
+        workspace_q_rows * int(caps.group_budget) * torch.float32.itemsize
+    )
+    topk_indices_b_nbytes = (
         workspace_q_rows * int(caps.group_budget) * torch.int32.itemsize
     )
     stable_topk_blocks = math.ceil(score_workspace_width / _STABLE_TOPK_BLOCK)
@@ -1037,9 +1045,9 @@ def _scratch_layout(
     topk_indices_offset = _align_up(offset)
     offset = topk_indices_offset + topk_indices_nbytes
     topk_values_b_offset = _align_up(offset)
-    offset = topk_values_b_offset + topk_values_nbytes
+    offset = topk_values_b_offset + topk_values_b_nbytes
     topk_indices_b_offset = _align_up(offset)
-    offset = topk_indices_b_offset + topk_indices_nbytes
+    offset = topk_indices_b_offset + topk_indices_b_nbytes
     topk_offset = _align_up(offset)
     offset = topk_offset + topk_workspace_nbytes
     partial_output_offset = _align_up(offset)
@@ -1072,9 +1080,9 @@ def _scratch_layout(
             topk_indices_offset_bytes=topk_indices_offset,
             topk_indices_nbytes=topk_indices_nbytes,
             topk_values_b_offset_bytes=topk_values_b_offset,
-            topk_values_b_nbytes=topk_values_nbytes,
+            topk_values_b_nbytes=topk_values_b_nbytes,
             topk_indices_b_offset_bytes=topk_indices_b_offset,
-            topk_indices_b_nbytes=topk_indices_nbytes,
+            topk_indices_b_nbytes=topk_indices_b_nbytes,
             topk_offset_bytes=topk_offset,
             topk_nbytes=topk_workspace_nbytes,
             partial_output_offset_bytes=partial_output_offset,
@@ -2427,13 +2435,13 @@ def _bind_materialized(
     topk_values = _scratch_view(
         scratch_storage,
         offset_bytes=layout.topk_values_offset_bytes,
-        shape=(workspace_q_rows, int(caps.group_budget)),
+        shape=(int(caps.max_q_rows), int(caps.group_budget)),
         dtype=torch.float32,
     )
     topk_group_ids = _scratch_view(
         scratch_storage,
         offset_bytes=layout.topk_indices_offset_bytes,
-        shape=(workspace_q_rows, int(caps.group_budget)),
+        shape=(int(caps.max_q_rows), int(caps.group_budget)),
         dtype=torch.int32,
     )
     topk_values_b = _scratch_view(
@@ -2760,13 +2768,13 @@ def _qsa_decode_impl(
     topk_values = _scratch_view(
         scratch,
         offset_bytes=int(topk_values_offset_bytes),
-        shape=(work_rows, group_budget),
+        shape=(rows, group_budget),
         dtype=torch.float32,
     )
     topk_ids = _scratch_view(
         scratch,
         offset_bytes=int(topk_indices_offset_bytes),
-        shape=(work_rows, group_budget),
+        shape=(rows, group_budget),
         dtype=torch.int32,
     )
     topk_values_b = _scratch_view(
@@ -2910,8 +2918,8 @@ def _qsa_decode_impl(
         chunk_scores = scores[:chunk_rows]
         chunk_eligible = eligible_counts[:chunk_rows]
         chunk_merge_lengths = merge_lengths[:chunk_rows]
-        chunk_topk_values = topk_values[:chunk_rows]
-        chunk_topk_ids = topk_ids[:chunk_rows]
+        chunk_topk_values = topk_values[row_slice]
+        chunk_topk_ids = topk_ids[row_slice]
         chunk_topk_values_b = topk_values_b[:chunk_rows]
         chunk_topk_ids_b = topk_ids_b[:chunk_rows]
         chunk_tie_counts = tie_counts[:chunk_rows]

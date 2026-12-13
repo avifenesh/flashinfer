@@ -4024,47 +4024,117 @@ def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
         assert (binding.scratch == poison).all()
 
 
-def test_qsa_prefill_reuses_workspace_for_final_row() -> None:
+@pytest.mark.parametrize("mode", ["attention", "groups_only", "dcp"])
+def test_qsa_prefill_reuses_workspace_for_final_row(mode) -> None:
     device = require_sm120()
     rows = 2049
+    distributed = mode == "dcp"
     caps = _caps(
         device,
         max_batch=1,
         max_raw_state_slots=1,
         max_q_rows=rows,
-        max_seq_len=4096,
-        num_main_cache_pages=64,
-        num_compressed_cache_pages=64,
+        max_seq_len=16384 if distributed else 8192,
+        num_main_cache_pages=128,
+        num_compressed_cache_pages=128,
         main_page_size=64,
         compressed_page_size=16,
+        score_workspace_bytes=2048 * 1024 * 4,
+        dcp_size=2 if distributed else 1,
+        cp_kv_cache_interleave_size=4,
     )
     binding = _allocate_binding(caps)
     assert binding.state.workspace_q_rows == 2048
-    binding.main_block_table[0].copy_(torch.arange(64, device=device))
-    binding.compressed_block_table[0].copy_(torch.arange(64, device=device))
-    binding.main_k_cache.zero_()
-    binding.main_v_cache.fill_(1)
-    binding.compressed_k_cache.zero_()
+    assert binding.state.num_score_chunks > 1
+    binding.main_block_table[0].copy_(torch.arange(128, device=device))
+    binding.compressed_block_table[0].copy_(torch.arange(128, device=device))
+    generator = torch.Generator(device=device).manual_seed(513)
+    for cache in (
+        binding.main_k_cache,
+        binding.main_v_cache,
+        binding.compressed_k_cache,
+    ):
+        cache.normal_(generator=generator)
     binding.raw_k_ring.zero_()
+    start = 8192 if distributed else 4096
     dynamic = _dynamic_inputs(
         binding,
-        positions=tuple(range(rows)),
+        positions=tuple(range(start, start + rows)),
         request_ids=(0,) * rows,
         accepted_tokens=(0,),
         is_prefilling=(True,),
     )
-    dynamic["raw_index_key"].zero_()
-    qsa.run(binding, **dynamic)
+
+    def invoke():
+        if distributed:
+            selection = qsa.select(binding, **dynamic)
+            assert (
+                selection.group_ids.shape
+                == selection.scores.shape
+                == (rows, caps.group_budget)
+            )
+            return qsa.attend(
+                binding,
+                query=dynamic["query"],
+                request_ids=dynamic["request_ids"],
+                query_positions=dynamic["query_positions"],
+                selection=qsa.LocalSelection(
+                    group_ids=selection.group_ids * 2, scores=selection.scores
+                ),
+            )[0]
+        if mode == "groups_only":
+            return qsa.run(binding, **dynamic, selection_only=True, groups_only=True)
+        return qsa.run(binding, **dynamic)
+
+    invoke()
     graph = _cuda_graph()
     with torch.cuda.graph(graph):
-        result = qsa.run(binding, **dynamic)
+        result = invoke()
+    binding.scratch.fill_(0xA5)
     binding.selected_positions.fill_(-1)
-    binding.output.zero_()
+    binding.output.fill_(float("nan"))
     graph.replay()
+    assert binding.topk_group_ids.shape == (rows, caps.group_budget)
     for row in (0, 2047, 2048):
-        selected = binding.selected_positions[row]
-        assert torch.equal(
-            selected[: row + 1].sort().values, torch.arange(row + 1, device=device)
+        sl = slice(row, row + 1)
+        prepared = gemma_rmsnorm_reference(
+            dynamic["index_query"][sl], binding.index_q_norm_weight, caps.rms_norm_eps
         )
-        assert torch.all(selected[row + 1 :] == -1)
-        torch.testing.assert_close(result[row], torch.ones_like(result[row]))
+        positions = dynamic["query_positions"][sl]
+        if distributed:
+            # Rank zero owns every other completed group at interleave four.
+            groups = (positions + 1) // caps.compress_ratio
+            positions = ((groups + 1) // 2) * caps.compress_ratio - 1
+        scores, selected = score_select_reference(
+            prepared,
+            binding.compressed_k_cache.flatten(0, 1),
+            positions,
+            start + rows,
+            caps.compress_ratio,
+            caps.budget,
+        )
+        if mode != "attention":
+            ids = (
+                selected[:, : caps.budget : caps.compress_ratio] // caps.compress_ratio
+            )
+            assert torch.equal(binding.topk_group_ids[sl], ids)
+            torch.testing.assert_close(
+                binding.topk_values[sl],
+                scores.gather(1, ids.long()),
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            if distributed:
+                assert torch.isfinite(result[row]).all()
+            continue
+        assert torch.equal(binding.selected_positions[sl], selected)
+        expected = sparse_paged_gqa_reference(
+            dynamic["query"][sl],
+            binding.main_k_cache,
+            binding.main_v_cache,
+            binding.main_block_table,
+            dynamic["request_ids"][sl],
+            selected,
+            dynamic["query_positions"][sl],
+        )
+        torch.testing.assert_close(result[sl], expected, rtol=0.0, atol=2e-2)
