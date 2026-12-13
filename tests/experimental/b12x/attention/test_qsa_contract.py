@@ -1970,20 +1970,23 @@ def test_qsa_paged_representative_scores_match_fp32_reference() -> None:
     torch.testing.assert_close(scores, expected_scores, rtol=1e-3, atol=1e-3)
 
 
-
-
 @pytest.mark.parametrize(
-    ("score_workspace_bytes", "chunks", "width"),
-    [(None, 9, 8192), (512 * 1024 * 1024, 3, 32768), (1024 * 1024 * 1024, 1, 65536)],
+    ("max_q_rows", "score_workspace_bytes", "chunks", "width"),
+    [
+        (4096, None, 5, 16384),
+        (8192, None, 5, 16384),
+        (4096, 256 * 1024 * 1024, 3, 32768),
+        (4096, 512 * 1024 * 1024, 1, 65536),
+    ],
 )
 def test_qsa_score_workspace_bound_sets_selection_chunks(
-    score_workspace_bytes, chunks, width
+    max_q_rows, score_workspace_bytes, chunks, width
 ) -> None:
     from b12x.preparation.types import FrozenMapping
 
     caps = _caps(
         "cuda:0",
-        max_q_rows=4096,
+        max_q_rows=max_q_rows,
         max_seq_len=262144,
         main_page_size=64,
         compressed_page_size=16,
@@ -1993,9 +1996,13 @@ def test_qsa_score_workspace_bound_sets_selection_chunks(
     )
     query = qsa_contract._query_from_caps(caps, FrozenMapping())
     assert qsa_contract._caps_from_query(query, ordinal=0) == caps
-    _, chunk_groups, workspace_width, num_chunks, *_ = qsa_contract._scratch_layout(caps)
+    _, chunk_groups, workspace_width, num_chunks, _, workspace_q_rows = (
+        qsa_contract._scratch_layout(caps)
+    )
+    assert workspace_q_rows == min(max_q_rows, 2048)
     assert (num_chunks, workspace_width) == (chunks, width)
     assert chunk_groups * num_chunks >= caps.max_groups
+
 
 @pytest.mark.parametrize(
     ("rows_per_request", "group_offset"),
@@ -2026,9 +2033,9 @@ def test_qsa_tiled_scores_match_scalar_oracle(
         cp_kv_cache_interleave_size=4 if dcp_size > 1 else 1,
     )
     generator = torch.Generator(device="cpu").manual_seed(98911)
-    cache = torch.randn(
-        (256, 16, caps.index_head_dim), generator=generator
-    ).to(device=device, dtype=torch.bfloat16)
+    cache = torch.randn((256, 16, caps.index_head_dim), generator=generator).to(
+        device=device, dtype=torch.bfloat16
+    )
     table = torch.randperm(256, generator=generator)[: 3 * 64].view(3, 64)
     table[1, 5] = -1
     table = table.to(device=device, dtype=torch.int32)
@@ -2075,6 +2082,7 @@ def test_qsa_tiled_scores_match_scalar_oracle(
     read = (columns >= carry[:, None]) & (columns < expected_merge[:, None])
     assert read.any()
     torch.testing.assert_close(actual[read], expected[read], rtol=1e-6, atol=1e-6)
+
 
 @pytest.mark.parametrize(
     ("rank", "expected_eligible"), [(0, 1), (1, 0), (2, 0), (3, 0)]
@@ -4014,3 +4022,49 @@ def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
         assert (binding.output == 19).all()
         assert (binding.selected_positions == -17).all()
         assert (binding.scratch == poison).all()
+
+
+def test_qsa_prefill_reuses_workspace_for_final_row() -> None:
+    device = require_sm120()
+    rows = 2049
+    caps = _caps(
+        device,
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=rows,
+        max_seq_len=4096,
+        num_main_cache_pages=64,
+        num_compressed_cache_pages=64,
+        main_page_size=64,
+        compressed_page_size=16,
+    )
+    binding = _allocate_binding(caps)
+    assert binding.state.workspace_q_rows == 2048
+    binding.main_block_table[0].copy_(torch.arange(64, device=device))
+    binding.compressed_block_table[0].copy_(torch.arange(64, device=device))
+    binding.main_k_cache.zero_()
+    binding.main_v_cache.fill_(1)
+    binding.compressed_k_cache.zero_()
+    binding.raw_k_ring.zero_()
+    dynamic = _dynamic_inputs(
+        binding,
+        positions=tuple(range(rows)),
+        request_ids=(0,) * rows,
+        accepted_tokens=(0,),
+        is_prefilling=(True,),
+    )
+    dynamic["raw_index_key"].zero_()
+    qsa.run(binding, **dynamic)
+    graph = _cuda_graph()
+    with torch.cuda.graph(graph):
+        result = qsa.run(binding, **dynamic)
+    binding.selected_positions.fill_(-1)
+    binding.output.zero_()
+    graph.replay()
+    for row in (0, 2047, 2048):
+        selected = binding.selected_positions[row]
+        assert torch.equal(
+            selected[: row + 1].sort().values, torch.arange(row + 1, device=device)
+        )
+        assert torch.all(selected[row + 1 :] == -1)
+        torch.testing.assert_close(result[row], torch.ones_like(result[row]))

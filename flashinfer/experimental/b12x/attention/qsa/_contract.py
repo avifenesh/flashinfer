@@ -43,6 +43,7 @@ from ._sparse_gqa_cute_config import (
 
 _ALIGN_BYTES = 256
 _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
+_MAX_WORKSPACE_Q_ROWS = 2048
 _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
 _MAX_SCORE_CHUNK_GROUPS = 65536
@@ -957,7 +958,8 @@ def _scratch_layout(
     *,
     split_cta_cap: int = 0,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
-    workspace_q_rows = int(caps.max_q_rows)
+    # Bound row scratch so long prefills retain space for score columns and the top-k carry.
+    workspace_q_rows = min(int(caps.max_q_rows), _MAX_WORKSPACE_Q_ROWS)
     score_width_limit = max(
         1,
         int(caps.score_workspace_bytes or _SCORE_WORKSPACE_LIMIT_BYTES)
