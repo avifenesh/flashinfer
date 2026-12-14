@@ -272,7 +272,7 @@ def compile_sparse_paged_gqa(
     request_ids: torch.Tensor,
     selected_positions: torch.Tensor,
     direct_kv_warps: int,
-    selected_forward_fp8: bool,
+    selected_forward_fp8: bool = False,
     return_lse: bool = False,
     output_gate: torch.Tensor | None = None,
     key_scales: torch.Tensor | None = None,
@@ -359,9 +359,20 @@ def launch_sparse_paged_gqa(
 ) -> torch.Tensor:
     """Launch the allocation-free CuTe Qwen sparse GQA into ``output``."""
     if compile_only_launches_enabled():
+        direct = int(query.shape[0]) > split_row_limit(int(key_cache.shape[2]))
+        if _prepared is not None:
+            # Discovery and worker compilation must use the plan's frozen kernel.
+            programs = (
+                _prepared["direct"]
+                if direct
+                else (_prepared["split"], _prepared["merge"])
+            )
+            for program in program_keys(programs):
+                record_program(program)
+            return
+
         from ..paged._selected_forward import _compile, launch_sparse_gqa_merge
 
-        direct = int(query.shape[0]) > split_row_limit(int(key_cache.shape[2]))
         _, raw = _compile(
             query=query,
             key_cache=key_cache,

@@ -302,6 +302,23 @@ def test_sm121_default_split_cta_cap_and_sm120_preservation():
     )
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"selected_forward_fp8": 1},
+        {"kv_dtype": "bfloat16"},
+        {"dcp_size": 2, "cp_kv_cache_interleave_size": 4},
+        {"q_heads": 34},
+    ],
+)
+def test_selected_forward_fp8_rejects_invalid_queries(changes):
+    stock = query(changes.get("kv_dtype", "float8_e4m3fn"))
+    candidate = replace(stock, **{"selected_forward_fp8": True, **changes})
+    TUNING.validate_query(replace(candidate, selected_forward_fp8=False), DEVICE)
+    with pytest.raises(ValueError, match="selected_forward_fp8"):
+        TUNING.validate_query(candidate, DEVICE)
+
+
 def test_selected_forward_fp8_has_one_direct_tile():
     stock = replace(query("float8_e4m3fn"), autotune_effort="audit")
     fp8 = replace(stock, selected_forward_fp8=True)

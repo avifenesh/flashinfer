@@ -1689,10 +1689,34 @@ def test_sparse_gqa_uses_int64_for_high_physical_page_offsets(
     torch.testing.assert_close(actual, expected, rtol=0.0, atol=0.0)
 
 
+def test_compile_sparse_paged_gqa_defaults_to_stock():
+    from b12x._lib.compile_plan import compile_only_launches, program_keys
+    from b12x.attention.paged._controls import paged_controls
+
+    device = require_sm120()
+    with (
+        torch.cuda.device(device),
+        paged_controls({"B12X_SELECTED_FORWARD_FP8": "1"}),
+        compile_only_launches(),
+    ):
+        kv = torch.empty((4, 32, 1, 256), dtype=torch.float8_e4m3fn, device=device)
+        programs = qsa.compile_sparse_paged_gqa(
+            query=torch.empty((2, 6, 256), dtype=torch.bfloat16, device=device),
+            key_cache=kv,
+            value_cache=torch.empty_like(kv),
+            request_ids=torch.empty(2, dtype=torch.int32, device=device),
+            selected_positions=torch.empty((2, 2051), dtype=torch.int32, device=device),
+            direct_kv_warps=2,
+        )
+    (direct,) = program_keys(programs["direct"])
+    assert direct.name == "attention.paged.selected_forward"
+
+
 @pytest.mark.parametrize("use_gate", [False, True])
 def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
     use_gate: bool,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     from b12x.attention.paged import _selected_forward as sf
     from b12x.attention.paged._controls import paged_controls
@@ -1746,8 +1770,8 @@ def test_selected_forward_fp8_tensor_core_opt_in_matches_bf16(
         compiled_targets.append(type(kernel))
         return orig_compile(kernel, *args, **kwargs)
 
-    monkeypatch.setattr(sf, "_KERNEL_CACHE", {})
-    monkeypatch.setattr(sf, "_WARMED", {})
+    sf.clear_caches()
+    request.addfinalizer(sf.clear_caches)
     monkeypatch.setattr(sf, "b12x_compile", traced_compile)
 
     out_bf16 = torch.empty_like(q)

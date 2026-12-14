@@ -4021,18 +4021,32 @@ def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
         assert (binding.scratch == poison).all()
 
 
-def test_selected_forward_fp8_is_frozen_before_qsa_preparation(tmp_path):
-    from b12x._lib.compile_plan import program_keys
+@pytest.mark.parametrize(
+    "kv_heads,max_q_rows", [(1, 2), (1, 128), (1, 129), (2, 64), (2, 65)]
+)
+def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
+    kv_heads, max_q_rows, tmp_path
+):
+    from b12x._lib.compile_plan import evict_planning_artifacts, program_keys
+    from b12x._lib.compile_pool import describe_compilation
     from b12x.attention.paged._controls import paged_controls, snapshot_paged_controls
 
     name = "B12X_SELECTED_FORWARD_FP8"
     assert name not in snapshot_paged_controls()
-    caps = _caps(kv_dtype=torch.float8_e4m3fn)
+    # Exercise split and direct preparation on either side of the row limit.
+    caps = _caps(kv_dtype=torch.float8_e4m3fn, kv_heads=kv_heads, max_q_rows=max_q_rows)
     for enabled in (False, True, False):
         with paged_controls({name: str(int(enabled))}):
             plan = qsa.plan(caps, invocation=_invocation(caps))
         assert plan.query.selected_forward_fp8 is enabled
         with paged_controls({name: str(int(not enabled))}):
+            # The warmup-only session in _allocate_binding skips discovery.
+            config = qsa_contract.TUNING.default_config(plan.query, None)
+            (job,) = plan._compile_jobs(config, caps.device)
+            try:
+                describe_compilation(job)
+            finally:
+                evict_planning_artifacts()
             binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
         (direct,) = program_keys(binding.state.programs.sparse["direct"])
         assert direct.name == (

@@ -9,7 +9,7 @@ from b12x.preparation._efficiency import (
     capture_autotune_effort,
 )
 
-from ..paged._controls import FP8_DIRECT_KV_WARPS
+from ..paged._controls import FP8_DIRECT_KV_WARPS, use_selected_forward_fp8
 from ._sparse_gqa_cute_config import (
     BLOCK_N as _QWEN_CUTE_BLOCK_N,
     NUM_SPLITS as _QWEN_CUTE_NUM_SPLITS,
@@ -239,6 +239,22 @@ def _validate_query(
             "QSA requires the native CuTe sparse-GQA geometry: positive "
             "q_heads divisible by kv_heads, head_dim=256, and "
             "selection_width>=2051"
+        )
+    if not isinstance(query.selected_forward_fp8, bool):
+        raise ValueError("QSA selected_forward_fp8 must be a bool")
+    if query.selected_forward_fp8 and (
+        query.dcp_size != 1
+        or not use_selected_forward_fp8(
+            fp8_kv=query.kv_dtype == "float8_e4m3fn",
+            head_dim=query.head_dim,
+            q_heads=query.q_heads,
+            kv_heads=query.kv_heads,
+            enabled=True,
+        )
+    ):
+        raise ValueError(
+            "QSA selected_forward_fp8 requires FP8 E4M3 KV, head_dim=256, "
+            "at most 16 query heads per KV head, and dcp_size=1"
         )
     if query.head_dim != 256 or query.index_head_dim != 128:
         raise ValueError("unsupported QSA head dimensions")
