@@ -706,6 +706,10 @@ def test_kda_segment_default_config_is_member_of_eligible_choices(
         (16, 8, 2048, True),
         (48, 2, 2048, True),
         (96, 1, 2048, True),
+        # SM120 retains the base window above 16 MiB of state or 96 MiB of records.
+        (64, 5, 2048, True),
+        (223, 1, 2048, True),
+        (224, 1, 2048, True),
     ],
 )
 def test_sm121_kda_segment_default_config_and_choices(
@@ -769,17 +773,56 @@ def test_sm121_kda_segment_default_config_and_choices(
                     assert w in w_choices
             assert choices == {cfg for _, cfg in SEGMENT_TUNING.choices(active, None)}
 
-    # Non-SM121 defaults and candidate sets stay unchanged.
+    # All these segments span more than 32 tiles, even at the smallest capacity.
     none_choices = {cfg for _, cfg in SEGMENT_TUNING.choices(query, None)}
     for other_dev in (sm120, sm103, None):
         cfg_other = SEGMENT_TUNING.default_config(query, other_dev)
         assert cfg_other.v_split == 64
         assert cfg_other.k_split == 1
         assert cfg_other.stages == 2
-        assert cfg_other.window_tiles == base_window
+        assert cfg_other.window_tiles == 32
+        SEGMENT_TUNING.validate_config(query, cfg_other, other_dev)
         assert {
             cfg for _, cfg in SEGMENT_TUNING.choices(query, other_dev)
         } == none_choices
+
+
+def test_sm121_kda_segment_preserves_base_window_above_64_seqs() -> None:
+    from dataclasses import replace
+
+    from b12x.preparation import DeviceIdentity
+    from b12x.sequence.kda_prefill._segment import SEGMENT_TUNING
+    from b12x.sequence.kda_prefill._tuning import KdaPrefillQuery
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+
+    query = KdaPrefillQuery(
+        heads=4,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        max_tokens=2048,
+        max_seqs=65,
+        max_state_slots=262,
+        null_state_index=0,
+        qk_l2norm=True,
+        checkpoint_export=False,
+    )
+    default_121 = SEGMENT_TUNING.default_config(query, sm121)
+    assert default_121.window_tiles == 193
+    SEGMENT_TUNING.validate_config(query, default_121, sm121)
+
+    for effort in ("default", "audit"):
+        active = replace(query, autotune_effort=effort)
+        choices_121 = {cfg for _, cfg in SEGMENT_TUNING.choices(active, sm121)}
+        choices_120 = {cfg for _, cfg in SEGMENT_TUNING.choices(active, sm120)}
+        assert choices_121 == choices_120
+        assert len(choices_121) == 24
+        assert {cfg.window_tiles for cfg in choices_121} == {65, 193}
+        assert default_121 in choices_121
+        for cfg in choices_121:
+            SEGMENT_TUNING.validate_config(active, cfg, sm121)
 
 
 def test_sm121_kda_segment_default_valid_across_extreme_shapes() -> None:
@@ -847,29 +890,27 @@ def test_sm121_kda_segment_default_valid_across_extreme_shapes() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    ("heads", "max_seqs", "seg_tokens", "live_tokens", "expect_full_window"),
+    ("heads", "max_seqs", "live_tokens", "sm121_window", "full_window_override"),
     [
-        (64, 1, 1024, 1024, True),
-        (32, 1, 1024, 777, False),
-        (64, 2, 1024, 900, True),
+        (64, 1, 1024, 65, False),
+        (32, 1, 777, 32, False),
+        (64, 2, 900, 66, False),
+        (32, 1, 777, 32, True),
     ],
 )
-def test_sm121_kda_segment_default_matches_sequential_under_cuda_graph(
+def test_kda_segment_matches_sequential_under_cuda_graph(
     heads: int,
     max_seqs: int,
-    seg_tokens: int,
     live_tokens: int,
-    expect_full_window: bool,
+    sm121_window: int,
+    full_window_override: bool,
 ) -> None:
-    """SM121 unmocked default path matches sequential kda_prefill and replays bit-identically in CUDAGraph."""
-    require_b12x()
-    device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 1):
-        pytest.skip("SM121 default-path verification requires an SM121 GPU")
+    """Compare the default and the full-window candidate with sequential KDA."""
+    from b12x.sequence.kda_prefill import KdaPrefillConfig
 
-    from b12x.preparation import DeviceIdentity
-    from b12x.sequence._shared.delta_prefill.workspace import tiles_capacity
-    from b12x.sequence.kda_prefill._segment import SEGMENT_TUNING
+    device = require_b12x()
+    sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    seg_tokens = 1024
 
     torch.manual_seed(131 + heads + max_seqs + live_tokens)
     head_dim = 128
@@ -950,21 +991,22 @@ def test_sm121_kda_segment_default_matches_sequential_under_cuda_graph(
         null_state_index=0,
         checkpoint_export=False,
     )
+    override = None
+    if full_window_override:
+        override = KdaPrefillConfig(
+            v_split=16, stages=2, window_tiles=seg_caps.tiles_capacity
+        )
     seg_plan = kda_prefill.segment_plan(
         seg_caps,
         invocation=kda_prefill.invocation_from_tensors(
             A_log=A_log, dt_bias=dt_bias, initial_state_indices=idx_zero
         ),
+        override=override,
     )
-
-    props = torch.cuda.get_device_properties(device)
-    dev_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, props.name)
-    expected_cfg = SEGMENT_TUNING.default_config(seg_plan.query, dev_id)
-    full_window = tiles_capacity(seg_tokens, max_seqs)
-    assert expected_cfg.v_split == 32
-    assert expected_cfg.stages == 2
-    assert expected_cfg.window_tiles == (
-        full_window if expect_full_window else min(full_window, max(max_seqs, 32))
+    expected_cfg = override or KdaPrefillConfig(
+        v_split=32 if sm121 else 64,
+        stages=2,
+        window_tiles=sm121_window if sm121 else 32,
     )
 
     with PreparationSession(device=device, autotune=False) as session:
@@ -975,7 +1017,7 @@ def test_sm121_kda_segment_default_matches_sequential_under_cuda_graph(
                     prepare_call=lambda st: PreparedCall(run=lambda: None),
                 ),
                 seg_plan.request(
-                    name="seg_sm121_default",
+                    name="segment",
                     prepare_call=lambda st: PreparedCall(run=lambda: None),
                 ),
             )

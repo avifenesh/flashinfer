@@ -119,6 +119,7 @@ def _allocate_binding(
     caps: qsa.Caps,
     *,
     plan: qsa.Plan | None = None,
+    cache_dir=None,
 ) -> qsa.Binding:
     declaration = qsa.plan(caps, invocation=_invocation(caps)) if plan is None else plan
     device = caps.device
@@ -261,7 +262,9 @@ def _allocate_binding(
         )
 
     resources = _resources()
-    session = resources.enter_context(PreparationSession(device=device, autotune=False))
+    session = resources.enter_context(
+        PreparationSession(device=device, autotune=False, cache_dir=cache_dir)
+    )
     result = session.prepare(
         (
             declaration.request(
@@ -1973,6 +1976,9 @@ def test_qsa_paged_representative_scores_match_fp32_reference() -> None:
 @pytest.mark.parametrize(
     ("max_q_rows", "score_workspace_bytes", "chunks", "width"),
     [
+        (2047, None, 5, 16392),
+        (2048, None, 5, 16384),
+        (2049, None, 5, 16384),
         (4096, None, 5, 16384),
         (8192, None, 5, 16384),
         (4096, 256 * 1024 * 1024, 3, 32768),
@@ -1996,10 +2002,20 @@ def test_qsa_score_workspace_bound_sets_selection_chunks(
     )
     query = qsa_contract._query_from_caps(caps, FrozenMapping())
     assert qsa_contract._caps_from_query(query, ordinal=0) == caps
-    _, chunk_groups, workspace_width, num_chunks, _, workspace_q_rows = (
+    layout, chunk_groups, workspace_width, num_chunks, _, workspace_q_rows = (
         qsa_contract._scratch_layout(caps)
     )
     assert workspace_q_rows == min(max_q_rows, 2048)
+    assert (
+        layout.topk_values_nbytes
+        == layout.topk_indices_nbytes
+        == (max_q_rows * caps.group_budget * 4)
+    )
+    assert (
+        layout.topk_values_b_nbytes
+        == layout.topk_indices_b_nbytes
+        == (workspace_q_rows * caps.group_budget * 4)
+    )
     assert (num_chunks, workspace_width) == (chunks, width)
     assert chunk_groups * num_chunks >= caps.max_groups
 
@@ -4024,30 +4040,52 @@ def test_qsa_cache_only_replay_matches_cache_mutations(shared_pool, compiled):
         assert (binding.scratch == poison).all()
 
 
-@pytest.mark.parametrize("mode", ["attention", "groups_only", "dcp"])
-def test_qsa_prefill_reuses_workspace_for_final_row(mode) -> None:
+@pytest.mark.parametrize(
+    ("mode", "rows", "pages", "score_width"),
+    [
+        ("attention", 2049, 128, 1024),
+        ("groups_only", 2049, 128, 1024),
+        ("dcp", 2049, 128, 1024),
+        # 4096 groups plus a 512-group carry. Only the first 2048 rows stripe.
+        ("groups_only", 3000, 512, 4608),
+    ],
+)
+def test_qsa_prefill_reuses_workspace_for_final_row(
+    mode, rows, pages, score_width
+) -> None:
     device = require_sm120()
-    rows = 2049
     distributed = mode == "dcp"
     caps = _caps(
         device,
         max_batch=1,
         max_raw_state_slots=1,
         max_q_rows=rows,
-        max_seq_len=16384 if distributed else 8192,
-        num_main_cache_pages=128,
-        num_compressed_cache_pages=128,
+        max_seq_len=pages * 64 * (2 if distributed else 1),
+        num_main_cache_pages=pages,
+        num_compressed_cache_pages=pages,
         main_page_size=64,
         compressed_page_size=16,
-        score_workspace_bytes=2048 * 1024 * 4,
+        score_workspace_bytes=2048 * score_width * 4,
         dcp_size=2 if distributed else 1,
         cp_kv_cache_interleave_size=4,
     )
     binding = _allocate_binding(caps)
     assert binding.state.workspace_q_rows == 2048
     assert binding.state.num_score_chunks > 1
-    binding.main_block_table[0].copy_(torch.arange(128, device=device))
-    binding.compressed_block_table[0].copy_(torch.arange(128, device=device))
+    if rows == 3000:
+        assert binding.state.score_chunk_groups == 4096
+        for size, striped in ((2048, True), (952, False)):
+            assert (
+                qsa_contract._supports_chunk0_stripe(
+                    group_offset=0,
+                    dcp_size=caps.dcp_size,
+                    chunk_rows=size,
+                    group_count=4096,
+                )
+                is striped
+            )
+    binding.main_block_table[0].copy_(torch.arange(pages, device=device))
+    binding.compressed_block_table[0].copy_(torch.arange(pages, device=device))
     generator = torch.Generator(device=device).manual_seed(513)
     for cache in (
         binding.main_k_cache,
@@ -4056,7 +4094,7 @@ def test_qsa_prefill_reuses_workspace_for_final_row(mode) -> None:
     ):
         cache.normal_(generator=generator)
     binding.raw_k_ring.zero_()
-    start = 8192 if distributed else 4096
+    start = caps.max_seq_len // 2
     dynamic = _dynamic_inputs(
         binding,
         positions=tuple(range(start, start + rows)),
@@ -4095,7 +4133,7 @@ def test_qsa_prefill_reuses_workspace_for_final_row(mode) -> None:
     binding.output.fill_(float("nan"))
     graph.replay()
     assert binding.topk_group_ids.shape == (rows, caps.group_budget)
-    for row in (0, 2047, 2048):
+    for row in sorted({0, 2047, 2048, rows - 1}):
         sl = slice(row, row + 1)
         prepared = gemma_rmsnorm_reference(
             dynamic["index_query"][sl], binding.index_q_norm_weight, caps.rms_norm_eps
@@ -4138,3 +4176,38 @@ def test_qsa_prefill_reuses_workspace_for_final_row(mode) -> None:
             dynamic["query_positions"][sl],
         )
         torch.testing.assert_close(result[sl], expected, rtol=0.0, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "kv_heads,max_q_rows", [(1, 2), (1, 128), (1, 129), (2, 64), (2, 65)]
+)
+def test_selected_forward_fp8_is_frozen_before_qsa_preparation(
+    kv_heads, max_q_rows, tmp_path
+):
+    from b12x._lib.compile_plan import evict_planning_artifacts, program_keys
+    from b12x._lib.compile_pool import describe_compilation
+    from b12x.attention.paged._controls import paged_controls, snapshot_paged_controls
+
+    name = "B12X_SELECTED_FORWARD_FP8"
+    assert name not in snapshot_paged_controls()
+    # Exercise split and direct preparation on either side of the row limit.
+    caps = _caps(kv_dtype=torch.float8_e4m3fn, kv_heads=kv_heads, max_q_rows=max_q_rows)
+    for enabled in (False, True, False):
+        with paged_controls({name: str(int(enabled))}):
+            plan = qsa.plan(caps, invocation=_invocation(caps))
+        assert plan.query.selected_forward_fp8 is enabled
+        with paged_controls({name: str(int(not enabled))}):
+            # The warmup-only session in _allocate_binding skips discovery.
+            config = qsa_contract.TUNING.default_config(plan.query, None)
+            (job,) = plan._compile_jobs(config, caps.device)
+            try:
+                describe_compilation(job)
+            finally:
+                evict_planning_artifacts()
+            binding = _allocate_binding(caps, plan=plan, cache_dir=tmp_path)
+        (direct,) = program_keys(binding.state.programs.sparse["direct"])
+        assert direct.name == (
+            "attention.paged.selected_forward_fp8"
+            if enabled
+            else "attention.paged.selected_forward"
+        )

@@ -35,18 +35,24 @@ def _dtype_name(dtype: torch.dtype) -> str:
     return str(dtype).removeprefix("torch.")
 
 
-def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
-    del caps, prefill_mg_enabled
+def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True, *_extra):
+    del caps, prefill_mg_enabled, _extra
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
+        ),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
     )
 
 
 @program_cache(scope="preparation", context_key=_sparse_mla_pdl_key)
-def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
+def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True, sm_count=None):
     """Extract real decode or prefill native programs from FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from b12x.attention._shared.mla.prefill import resolve_active_sm_count
     from ._scratch import (
         B12XSparseMLABinding,
         _materialize_sparse_mla_scratch,
@@ -96,6 +102,14 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
             latent_scale_per_token=caps.latent_scale_per_token,
             kv_cache=cache,
         )
+        resolved_sms = (
+            int(sm_count)
+            if sm_count is not None
+            else (
+                resolve_active_sm_count(device)
+                or torch.cuda.get_device_properties(device).multi_processor_count
+            )
+        )
         state = _SparseMlaState(
             caps,
             type(
@@ -106,7 +120,7 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
             _query_from_caps(
                 caps, FrozenMapping({"prefill_mg_enabled": prefill_mg_enabled})
             ),
-            torch.cuda.get_device_properties(device).multi_processor_count,
+            resolved_sms,
         )
         state.prime(
             binding,
@@ -125,7 +139,17 @@ def compile_sparse_mla(caps, ordinal, prefill_mg_enabled=True):
     return state.prepared
 
 
-@program_cache(scope="preparation")
+def _glm_next_writer_pdl_key(payload, ordinal):
+    from b12x.attention._shared.mla.kv_cache import _cache_writer_pdl_enabled
+
+    if bool(payload.get("nvfp4", False)):
+        return (False,)
+    slots_shape = payload.get("slots_shape")
+    max_tokens = int(slots_shape[0]) if slots_shape else None
+    return (_cache_writer_pdl_enabled(ordinal, num_tokens=max_tokens),)
+
+
+@program_cache(scope="preparation", context_key=_glm_next_writer_pdl_key)
 def compile_cache_writer(payload, ordinal):
     """Compile the exact cache writer from shape-faithful FakeTensor metadata."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -152,7 +176,11 @@ def compile_cache_writer(payload, ordinal):
                     kv_c, kv_c, cache, slots, True, False
                 )
             }
-        return {"writer": writer._compile_glm_next_mla_cache_writer(kv_c, cache, slots)}
+        return {
+            "writer": writer._compile_glm_next_mla_cache_writer(
+                kv_c, cache, slots, max_tokens=int(slots.shape[0])
+            )
+        }
 
 
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> SparseMlaQuery:
@@ -290,6 +318,8 @@ class _SparseMlaState:
                     latent_scale_per_token=self.caps.latent_scale_per_token,
                     traits_override=self.caps.cache_traits,
                     mg_enabled=self.query.prefill_mg_enabled,
+                    planned_q_rows=self.caps.max_q_rows,
+                    sm_count=self.sm_count,
                 )
         if not planning() and not compile_only_launches_enabled():
             load_programs(prepared)
@@ -342,6 +372,8 @@ class _SparseMlaState:
             traits_override=self.caps.cache_traits,
             prepared=self.prepared,
             mg_enabled=self.query.prefill_mg_enabled,
+            planned_q_rows=self.caps.max_q_rows,
+            sm_count=self.sm_count,
         )
 
 
@@ -360,11 +392,34 @@ def plan(
     layout = plan_sparse_mla_scratch(caps)
 
     def materialize(selection, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         del selection
-        compiled = compile_sparse_mla(caps, device.ordinal, query.prefill_mg_enabled)
+        sm_count = resolve_active_sm_count(device)
+        compiled = compile_sparse_mla(
+            caps, device.ordinal, query.prefill_mg_enabled, sm_count
+        )
         load_programs(compiled)
         return _SparseMlaState(
-            caps, layout, query, device.identity.sm_count, _compiled=compiled
+            caps,
+            layout,
+            query,
+            sm_count if sm_count is not None else device.identity.sm_count,
+            _compiled=compiled,
+        )
+
+    def compile_jobs(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
+        del config
+        return (
+            CompileJob.create(
+                "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
+                caps,
+                CompileJob.DEVICE_ORDINAL,
+                query.prefill_mg_enabled,
+                resolve_active_sm_count(device),
+            ),
         )
 
     return Plan(
@@ -372,14 +427,7 @@ def plan(
         query=query,
         invocation=invocation,
         override=override,
-        _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x.attention.sparse_mla._preparation:compile_sparse_mla",
-                caps,
-                CompileJob.DEVICE_ORDINAL,
-                query.prefill_mg_enabled,
-            ),
-        ),
+        _compile_jobs=compile_jobs,
         _memory_requirements=lambda config, device: MemoryRequirements(
             scratch=layout.scratch_specs()
         ),
@@ -414,9 +462,7 @@ class _WriterState:
                 kv_c, kv_c, kv_cache, slot_mapping, True, False
             )
         else:
-            _, args, _ = writer._glm_next_cache_writer_launch(
-                kv_c, kv_cache, slot_mapping
-            )
+            args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
         writer.run_compiled(self.compiled, args)
 
 
@@ -481,7 +527,7 @@ def plan_cache_writer(
             )
         else:
             compiled = writer._compile_glm_next_mla_cache_writer(
-                kv_c, kv_cache, slot_mapping
+                kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
             )
         load_programs(compiled)
         return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)

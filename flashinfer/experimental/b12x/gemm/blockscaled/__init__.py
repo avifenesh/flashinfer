@@ -48,9 +48,9 @@ including both separate activation packing and fused SwiGLU packing. Activation
 storage is part of prepared scratch; ordinary source rows retain identity semantics.
 
 MXFP4 packed weights use ``pack_weight(..., recipe="mxfp4")`` with swizzled
-K/32 E8M0 scales. BF16 source rows are quantized to MXFP4 through caller-owned
-workspace; A16 arithmetic is unsupported. Stored K must be divisible by 256,
-while logical K may be shorter and is zero-padded during activation packing.
+K/32 E8M0 scales. BF16 source rows execute either via quantized MXFP4
+activations (stored K divisible by 256, logical K zero-padded during activation
+packing) or via native SM120 A16 Tensor-Core GEMV (stored K divisible by 128).
 
 Caller-owned output/workspace buffers are described by the query and reserved
 before durable binding. Concurrent owners use disjoint buffers. Functional
@@ -85,6 +85,7 @@ META = OpMeta(
         "SUPPORTS_DENSE_ROPE_EPILOGUE",
         "SUPPORTS_K_ALIGNMENT_64",
         "SUPPORTS_SWIGLU_QUANTIZE_ROWS",
+        "SUPPORTS_SWIGLU_QUANT_MTAIL_127",
         "SWIGLU_DOWN_COMPONENT",
         "DenseResidualRunner",
         "DenseRopeRunner",

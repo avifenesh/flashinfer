@@ -7,6 +7,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import os
 
+DECODE_GRAPH_CHUNK_POLICY_CONTROLS = (
+    "B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES",
+    "B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES",
+)
+
 _NAMES = (
     "B12X_TURBO_ATTN",
     "B12X_PAGED_KV_TMA_PLANE_SWIZZLE",
@@ -31,8 +36,7 @@ _NAMES = (
     "B12X_PAGED_LAGUNA_HEAD_PAIR_WIDE_NOSWIZZLE",
     "B12X_PAGED_LAGUNA_DEBUG_PRINT_HEAD_PAIR_LAYOUT",
     "B12X_DEBUG_BF16_EXTEND_DIRECT_STORE",
-    "B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES",
-    "B12X_PAGED_DECODE_GRAPH_MIN_CHUNK_PAGES",
+    *DECODE_GRAPH_CHUNK_POLICY_CONTROLS,
     "B12X_DEBUG_PAGED_POLICY",
 )
 _CURRENT: ContextVar[Mapping[str, str | None] | None] = ContextVar(
@@ -60,3 +64,25 @@ def paged_controls(controls: Mapping[str, str | None]):
         yield
     finally:
         _CURRENT.reset(token)
+
+
+# A selected-forward tile covers 32 positions, equivalent to two 16-position warps.
+FP8_DIRECT_KV_WARPS = 2
+
+
+def use_selected_forward_fp8(
+    *,
+    fp8_kv: bool,
+    head_dim: int,
+    q_heads: int,
+    kv_heads: int,
+    enabled: bool | None = None,
+) -> bool:
+    """Resolve the direct kernel choice at declaration or for an unprepared call."""
+    if not fp8_kv or head_dim != 256 or q_heads // kv_heads > 16:
+        return False
+    return (
+        paged_control("B12X_SELECTED_FORWARD_FP8", "0") == "1"
+        if enabled is None
+        else enabled
+    )

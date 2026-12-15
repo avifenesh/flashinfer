@@ -11,6 +11,14 @@ if TYPE_CHECKING:
     from b12x.moe._shared.kernels.w4a16.mixed_trellis import MixedTrellisRotations
     from b12x.moe._shared.kernels.w4a16.prepare import PreparedW4A16MoeWeights
 
+from .._shared.trellis_codebooks import (
+    decode_trellis_rate_nibble,
+    is_half_bit_trellis,
+    normalize_trellis_bits,
+    trellis_half_bits,
+    trellis_tile_i16,
+    trellis_uniform_rate_byte,
+)
 from .config import (
     RateGranularity,
     ScaleGranularity,
@@ -296,7 +304,10 @@ def _local_rate_matrix(
 
 
 def _symmetric_bits(
-    config: TrellisConfig, rates: torch.Tensor, *, uniform_bits: int | None = None
+    config: TrellisConfig,
+    rates: torch.Tensor,
+    *,
+    uniform_bits: int | float | None = None,
 ) -> torch.Tensor:
     host = rates.detach().cpu().to(torch.int64)
     low = host & 0x0F
@@ -306,10 +317,30 @@ def _symmetric_bits(
             "fused MoE trellis rates must encode symmetric K values (0xKK)"
         )
     if uniform_bits is not None:
-        allowed = (uniform_bits,)
+        canonical_uniform = normalize_trellis_bits(uniform_bits)
+        if is_half_bit_trellis(canonical_uniform):
+            if config.codebook is not TrellisCodebook.MUL1:
+                raise ValueError(
+                    f"half-bit fused MoE rate {canonical_uniform} requires mul1, "
+                    f"got {config.codebook.value!r}"
+                )
+            expected_byte = trellis_uniform_rate_byte(canonical_uniform)
+            if not torch.equal(host, torch.full_like(host, expected_byte)):
+                observed = sorted(
+                    {
+                        decode_trellis_rate_nibble(int(v))
+                        for v in low.reshape(-1).tolist()
+                    }
+                )
+                raise ValueError(
+                    f"{config.codebook.value} fused MoE rates must use "
+                    f"K{(canonical_uniform,)}; observed {observed}"
+                )
+            return torch.full(low.shape, canonical_uniform, dtype=torch.float64)
+        allowed: tuple[int | float, ...] = (canonical_uniform,)
     elif config.codebook is TrellisCodebook.MCG:
         allowed = (3, 4, 5)
-    elif config.codebook is TrellisCodebook.LUT_E4M3:
+    elif config.codebook in (TrellisCodebook.LUT_E4M3, TrellisCodebook.MUL1):
         allowed = (3,)
     elif config.codebook is TrellisCodebook.PROCEDURAL_NPK:
         allowed = (2, 3, 4)
@@ -326,8 +357,8 @@ def _symmetric_bits(
     return low
 
 
-def _matrix_section_bytes(hidden_size: int, bits: int) -> int:
-    return (hidden_size // 16) * 64 * int(bits)
+def _matrix_section_bytes(hidden_size: int, bits: int | float) -> int:
+    return (hidden_size // 16) * 32 * trellis_half_bits(bits)
 
 
 def _bundle_offsets(bits: torch.Tensor, hidden_size: int) -> list[list[int]]:
@@ -337,7 +368,9 @@ def _bundle_offsets(bits: torch.Tensor, hidden_size: int) -> list[list[int]]:
         expert_offsets = []
         for projection in range(_PROJECTIONS):
             expert_offsets.append(cursor)
-            cursor += _matrix_section_bytes(hidden_size, int(bits[expert, projection]))
+            cursor += _matrix_section_bytes(
+                hidden_size, normalize_trellis_bits(bits[expert, projection].item())
+            )
         offsets.append(expert_offsets)
     return offsets
 
@@ -432,7 +465,7 @@ def _uniform_prepared(
     unique = sorted(set(bits.reshape(-1).tolist()))
     if len(unique) != 1:
         raise ValueError("uniform trellis preparation requires one K value")
-    bit = int(unique[0])
+    bit = normalize_trellis_bits(unique[0])
     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
     if allocate is not None:
@@ -443,9 +476,9 @@ def _uniform_prepared(
         up_suh = (
             gate_suh
             if shared_suh
-            else allocate(
-                up_suh.shape, dtype=up_suh.dtype, device=up_suh.device
-            ).copy_(up_suh)
+            else allocate(up_suh.shape, dtype=up_suh.dtype, device=up_suh.device).copy_(
+                up_suh
+            )
         )
         down_svh = allocate(
             down_svh.shape, dtype=down_svh.dtype, device=down_svh.device
@@ -492,6 +525,10 @@ def _uniform_prepared(
                 "expert_sign_patterns is invalid when expert transform is 'none'"
             )
         return prepared
+    if config.codebook is TrellisCodebook.MUL1:
+        raise ValueError(
+            "MUL1 trellis weights do not support intermediate_hadamard expert transforms"
+        )
     sign_patterns = weights.expert_sign_patterns
     if sign_patterns is None:
         raise ValueError(
@@ -551,10 +588,12 @@ def _uniform_prepared(
             neg = (
                 (intermediate[:, :2, :].view(torch.uint16).to(torch.int32) >> 15) & 1
             ).view(num_experts, 2 * (intermediate_size // 16), 16)
-            sign_words = (neg << bit_shifts).sum(dim=-1, dtype=torch.int32).to(torch.uint16)
-            rot_scales[:, intermediate_size : intermediate_size + intermediate_size // 8].view(
-                torch.uint16
-            ).copy_(sign_words)
+            sign_words = (
+                (neg << bit_shifts).sum(dim=-1, dtype=torch.int32).to(torch.uint16)
+            )
+            rot_scales[
+                :, intermediate_size : intermediate_size + intermediate_size // 8
+            ].view(torch.uint16).copy_(sign_words)
             rot_scales[:, intermediate_size + intermediate_size // 8].copy_(
                 intermediate[:, 0, 0].abs()
             )
@@ -874,7 +913,10 @@ def prepare_trellis_weights(
     bits = _symmetric_bits(config, rates, uniform_bits=source.uniform_bits)
     offsets = _bundle_offsets(bits, hidden_size)
     required_row_bytes = max(
-        offset + _matrix_section_bytes(hidden_size, int(bits[expert, projection]))
+        offset
+        + _matrix_section_bytes(
+            hidden_size, normalize_trellis_bits(bits[expert, projection].item())
+        )
         for expert, expert_offsets in enumerate(offsets)
         for projection, offset in enumerate(expert_offsets)
     )
@@ -942,7 +984,12 @@ def prepare_trellis_weights(
             down_svh=down_svh,
             extent=source.extent,
             staging=staging,
-            tile_config=tile_config or (64, 256, 64, 256),
+            tile_config=tile_config
+            or (
+                (64, 256, 64, 256)
+                if intermediate_size % 256 == 0 and hidden_size % 256 == 0
+                else (64, 128, 64, 128)
+            ),
             dummy_scale=dummy_scale,
             workspace=workspace,
             allocate=allocate,

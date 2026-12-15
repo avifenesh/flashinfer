@@ -8,10 +8,15 @@ from dataclasses import dataclass, replace
 import torch
 
 from b12x.moe._shared.trellis_codebooks import (
-    MCG,
     LUT_E4M3,
+    MCG,
+    MUL1,
     PROCEDURAL_NPK,
+    TRELLIS256_BITS,
     normalize_codebook,
+    normalize_trellis_bits,
+    trellis_tile_i16,
+    trellis_tile_u32,
     validate_codebook_bits,
 )
 
@@ -140,7 +145,7 @@ class TrellisWeightState:
     """
 
     codebook: str
-    bits: int
+    bits: int | float
     #: Set when the released container carries a UE8M0/K32 weight-scale plane
     #: (``procedural_npk``). The FC1 payload's N axis is gate-up while the
     #: stored plane is up-gate, so the FC1 lookup rotates the plane row by this
@@ -159,6 +164,8 @@ class TrellisWeightState:
     down_svh: torch.Tensor | None = None
     intermediate_hadamard: bool = False
     tile_config: tuple[int, int, int, int] | None = None
+    fc1_compact_span: object | None = None
+    fc2_compact_span: object | None = None
 
 
 @dataclass(frozen=True)
@@ -193,12 +200,24 @@ class PreparedW4A16MoeWeights:
     scale_format: str = "e4m3_k32"
     trellis: TrellisWeightState | None = None
 
+    def __post_init__(self) -> None:
+        if self.weight_layout == "trellis_t256" and self.trellis is None:
+            raise ValueError(
+                "PreparedW4A16MoeWeights with weight_layout='trellis_t256' requires "
+                "a TrellisWeightState annex"
+            )
+        if self.weight_layout != "trellis_t256" and self.trellis is not None:
+            raise ValueError(
+                f"PreparedW4A16MoeWeights with weight_layout={self.weight_layout!r} "
+                "cannot carry a TrellisWeightState annex"
+            )
+
     @property
     def trellis_codebook(self) -> str | None:
         return None if self.trellis is None else self.trellis.codebook
 
     @property
-    def trellis_bits(self) -> int:
+    def trellis_bits(self) -> int | float:
         return 3 if self.trellis is None else self.trellis.bits
 
     @property
@@ -276,7 +295,7 @@ class PreparedTrellis256DenseWeight:
     in_features: int
     out_features: int
     params_dtype: torch.dtype
-    trellis_bits: int
+    trellis_bits: int | float
     trellis_codebook: str
     mcg: torch.Tensor | None = None
     mul1_e4m3: torch.Tensor | None = None
@@ -294,6 +313,45 @@ class PreparedTrellis256DenseWeight:
     # required record-major storage order.
     trellis_pair_kind: str | None = None
     trellis_rate_axis: str | None = None
+    mul1: torch.Tensor | None = None
+
+    def __post_init__(self) -> None:
+        from .kernel.config import (
+            _trellis256_payload_byte_bounds,
+            _validate_trellis256_payload_u32,
+        )
+
+        bits = normalize_trellis_bits(self.trellis_bits)
+        object.__setattr__(self, "trellis_bits", bits)
+        if (self.trellis_pair_kind is None) != (self.trellis_rate_axis is None):
+            raise ValueError(
+                "trellis_pair_kind and trellis_rate_axis must be supplied together"
+            )
+        if self.trellis_pair_kind is not None:
+            if bits != 3:
+                raise ValueError(
+                    f"trellis_pair_kind={self.trellis_pair_kind!r} requires trellis_bits=3, "
+                    f"got {bits!r}"
+                )
+            if str(self.trellis_rate_axis).lower() not in {"k", "n"}:
+                raise ValueError(
+                    f"trellis_rate_axis must be 'k' or 'n', got {self.trellis_rate_axis!r}"
+                )
+        if int(self.trellis.numel()) > 0:
+            min_bytes, max_bytes, step_bytes = _trellis256_payload_byte_bounds(
+                num_experts=int(self.num_experts),
+                size_k=int(self.in_features),
+                size_n=int(self.out_features),
+                trellis_bits=bits,
+                pair_kind=self.trellis_pair_kind,
+            )
+            _validate_trellis256_payload_u32(
+                self.trellis,
+                name="PreparedTrellis256DenseWeight.trellis",
+                min_bytes=min_bytes,
+                max_bytes=max_bytes,
+                step_bytes=step_bytes,
+            )
 
 
 def _make_workspace(
@@ -302,13 +360,15 @@ def _make_workspace(
     max_blocks_per_sm: int = 4,
     min_elements: int = 0,
 ) -> torch.Tensor:
+    from b12x._lib.device_constants import allocate_constant
+
     props = torch.cuda.get_device_properties(device)
     sms = int(props.multi_processor_count)
-    return torch.zeros(
+    return allocate_constant(
         (max(sms * int(max_blocks_per_sm) + 2, int(min_elements)),),
         dtype=torch.int32,
         device=device,
-    )
+    ).zero_()
 
 
 def _scale_perms() -> tuple[list[int], list[int]]:
@@ -1467,29 +1527,33 @@ def _trellis256_random_native_tensor(
     return raw.to(torch.int32).contiguous()
 
 
-def _trellis256_bits_from_native_tensor(tensor: torch.Tensor, *, name: str) -> int:
-    """Recover the trellis bitrate from the native tile's final dimension."""
+def _trellis256_bits_from_native_tensor(
+    tensor: torch.Tensor, *, name: str
+) -> int | float:
+    """Recover the canonical trellis bitrate from the native tile's final dimension."""
     if tensor.ndim < 1:
         raise ValueError(f"trellis_t256 {name} must have at least one dimension")
-    words_per_bit = 16 if tensor.dtype == torch.int16 else 8
     if tensor.dtype not in (torch.int16, torch.int32):
         raise TypeError(
             f"trellis_t256 {name} must use native int16 or int32 storage, "
             f"got {tensor.dtype}"
         )
+    words_per_half_bit = 8 if tensor.dtype == torch.int16 else 4
     last = int(tensor.shape[-1])
-    if last % words_per_bit != 0:
+    if last % words_per_half_bit != 0:
         raise ValueError(
             f"trellis_t256 {name} final dimension {last} is not a native "
             f"{tensor.dtype} tile width"
         )
-    bits = last // words_per_bit
-    if bits not in (2, 3, 4, 5, 6):
+    half_bits = last // words_per_half_bit
+    raw_bits: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
+    try:
+        return normalize_trellis_bits(raw_bits, allowed=TRELLIS256_BITS)
+    except ValueError as exc:
         raise ValueError(
-            f"trellis_t256 {name} encodes unsupported {bits}-bpw storage; "
-            "expected 2, 3, 4, 5, or 6"
-        )
-    return bits
+            f"trellis_t256 {name} encodes unsupported {raw_bits}-bpw storage; "
+            f"expected one of {TRELLIS256_BITS}"
+        ) from exc
 
 
 def _trellis256_flat_native_view(
@@ -1497,12 +1561,14 @@ def _trellis256_flat_native_view(
     *,
     name: str,
     expected_prefix_shape: tuple[int, ...],
-    trellis_bits: int,
+    trellis_bits: int | float,
     device: torch.device,
 ) -> torch.Tensor:
-    trellis_bits = int(trellis_bits)
-    expected_i16_shape = (*expected_prefix_shape, 16 * trellis_bits)
-    expected_i32_shape = (*expected_prefix_shape, 8 * trellis_bits)
+    trellis_bits = normalize_trellis_bits(trellis_bits)
+    tile_i16 = trellis_tile_i16(trellis_bits)
+    tile_u32 = trellis_tile_u32(trellis_bits)
+    expected_i16_shape = (*expected_prefix_shape, tile_i16)
+    expected_i32_shape = (*expected_prefix_shape, tile_u32)
     if tensor.device != device:
         raise ValueError(
             f"trellis_t256 {name} must be on {device}, got {tensor.device}"
@@ -1513,8 +1579,8 @@ def _trellis256_flat_native_view(
         expected_shape = expected_i32_shape
     else:
         raise TypeError(
-            f"trellis_t256 {name} must be native int16 tiles ({16 * trellis_bits} words) "
-            f"or the identical int32 view ({8 * trellis_bits} words), got {tensor.dtype}"
+            f"trellis_t256 {name} must be native int16 tiles ({tile_i16} words) "
+            f"or the identical int32 view ({tile_u32} words), got {tensor.dtype}"
         )
     if tuple(tensor.shape) != expected_shape:
         raise ValueError(
@@ -1608,7 +1674,7 @@ def prepare_trellis256_moe_weights(
     seed: int = 0,
     params_dtype: torch.dtype = torch.bfloat16,
     w13_layout: str = "packed",
-    trellis_bits: int | None = None,
+    trellis_bits: int | float | None = None,
     dummy_scale: torch.Tensor | None = None,
     codebook: str | int = "mcg",
     w13_block_scale: torch.Tensor | None = None,
@@ -1644,18 +1710,18 @@ def prepare_trellis256_moe_weights(
     fc2_tile_n = int(fc2_tile_n)
     if params_dtype not in (torch.bfloat16, torch.float16):
         raise ValueError("trellis_t256 W4A16 weights require fp16 or bf16 activations")
-    requested_trellis_bits = None if trellis_bits is None else int(trellis_bits)
-    if requested_trellis_bits is not None and requested_trellis_bits not in (
-        2,
-        3,
-        4,
-        5,
-        6,
-    ):
-        raise ValueError(
-            "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
-            f"got {requested_trellis_bits}"
-        )
+    if trellis_bits is None:
+        requested_trellis_bits: int | float | None = None
+    else:
+        try:
+            requested_trellis_bits = normalize_trellis_bits(
+                trellis_bits, allowed=TRELLIS256_BITS
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"trellis_t256 bits must be one of {TRELLIS256_BITS}, "
+                f"got {trellis_bits!r}"
+            ) from exc
     if num_experts <= 0:
         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
     if hidden_size <= 0 or intermediate_size <= 0:
@@ -1736,26 +1802,27 @@ def prepare_trellis256_moe_weights(
             resolved_device = torch.device("cuda", torch.cuda.current_device())
         generator = torch.Generator(device=resolved_device)
         generator.manual_seed(int(seed))
+        tile_u32 = trellis_tile_u32(resolved_trellis_bits)
         if w13_layout == "trellis_t256_proj":
             w13_i32_shape = (
                 2,
                 num_experts,
                 hidden_size // 16,
                 intermediate_size // 16,
-                8 * resolved_trellis_bits,
+                tile_u32,
             )
         else:
             w13_i32_shape = (
                 num_experts,
                 hidden_size // 16,
                 w13_rows // 16,
-                8 * resolved_trellis_bits,
+                tile_u32,
             )
         w2_i32_shape = (
             num_experts,
             intermediate_size // 16,
             hidden_size // 16,
-            8 * resolved_trellis_bits,
+            tile_u32,
         )
         packed_w13 = _trellis256_random_native_tensor(
             w13_i32_shape, device=resolved_device, generator=generator
@@ -1772,10 +1839,10 @@ def prepare_trellis256_moe_weights(
                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
             )
         resolved_trellis_bits = w13_bits
-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
+        if resolved_trellis_bits not in TRELLIS256_BITS:
             raise ValueError(
-                "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
+                f"trellis_t256 tensors must encode one of {TRELLIS256_BITS} bpw, "
+                f"got {resolved_trellis_bits}"
             )
         if (
             requested_trellis_bits is not None
@@ -1966,9 +2033,7 @@ def prepare_trellis256_moe_weights(
                 f"tensor with shape (4,), got {tuple(dummy_scale.shape)}"
             )
     if int(dummy_scale.data_ptr()) % 16 != 0:
-        raise ValueError(
-            "trellis_t256 dummy_scale must be at least 16-byte aligned"
-        )
+        raise ValueError("trellis_t256 dummy_scale must be at least 16-byte aligned")
 
     have_w13_block_scale = w13_block_scale is not None
     have_w2_block_scale = w2_block_scale is not None
@@ -2044,24 +2109,40 @@ def prepare_trellis256_moe_weights(
 def _trellis256_marker_codebook(
     *,
     mcg: torch.Tensor | None,
-    mul1_e4m3: torch.Tensor | None,
+    mul1: torch.Tensor | None = None,
+    mul1_e4m3: torch.Tensor | None = None,
     codebook: str | None,
 ) -> str:
     if mul1_e4m3 is not None:
         raise ValueError(
-            "the MUL1 runtime marker is not supported; use the mcg or lut_e4m3 codebook"
+            "the mul1_e4m3 runtime marker is not supported; use mul1, mcg, or lut_e4m3"
+        )
+    if mcg is not None and mul1 is not None:
+        raise ValueError(
+            "trellis256 codebook markers mcg and mul1 are mutually exclusive"
         )
     marker_codebook: str | None = None
-    if mcg is not None:
-        if not isinstance(mcg, torch.Tensor):
-            marker_value = int(mcg) & 0xFFFFFFFF
+    for marker_name, marker, expected_codebook in (
+        ("mcg", mcg, MCG),
+        ("mul1", mul1, MUL1),
+    ):
+        if marker is None:
+            continue
+        if not isinstance(marker, torch.Tensor):
+            marker_value = int(marker) & 0xFFFFFFFF
         else:
-            if mcg.numel() != 1 or mcg.dtype not in (torch.int32, torch.uint32):
+            if marker.numel() != 1 or marker.dtype not in (torch.int32, torch.uint32):
                 raise ValueError(
-                    "trellis256 mcg marker must be a scalar int32/uint32 tensor"
+                    f"trellis256 {marker_name} marker must be a scalar int32/uint32 tensor"
                 )
-            marker_value = int(mcg.item()) & 0xFFFFFFFF
-        marker_codebook = _normalize_trellis256_codebook(marker_value)
+            marker_value = int(marker.item()) & 0xFFFFFFFF
+        resolved = _normalize_trellis256_codebook(marker_value)
+        if resolved != expected_codebook:
+            raise ValueError(
+                f"trellis256 {marker_name} marker sentinel {marker_value:#010x} "
+                f"resolves to {resolved!r}, expected {expected_codebook!r}"
+            )
+        marker_codebook = resolved
     explicit = None if codebook is None else _normalize_trellis256_codebook(codebook)
     if (
         marker_codebook is not None
@@ -2075,7 +2156,7 @@ def _trellis256_marker_codebook(
     normalized = marker_codebook or explicit
     if normalized is None:
         raise ValueError(
-            "trellis256 dense preparation requires mcg= or explicit codebook="
+            "trellis256 dense preparation requires mcg=, mul1=, or explicit codebook="
         )
     return normalized
 
@@ -2086,6 +2167,7 @@ def prepare_trellis256_dense_weight(
     svh: torch.Tensor,
     *,
     mcg: torch.Tensor | None = None,
+    mul1: torch.Tensor | None = None,
     mul1_e4m3: torch.Tensor | None = None,
     codebook: str | None = None,
     params_dtype: torch.dtype = torch.float16,
@@ -2156,6 +2238,7 @@ def prepare_trellis256_dense_weight(
             raise ValueError(f"trellis_t256 dense {name} must be contiguous")
     normalized_codebook = _trellis256_marker_codebook(
         mcg=mcg,
+        mul1=mul1,
         mul1_e4m3=mul1_e4m3,
         codebook=codebook,
     )
@@ -2191,6 +2274,7 @@ def prepare_trellis256_dense_weight(
         trellis_bits=trellis_bits,
         trellis_codebook=normalized_codebook,
         mcg=mcg,
+        mul1=mul1,
         mul1_e4m3=mul1_e4m3,
     )
 
@@ -2203,6 +2287,7 @@ def prepare_trellis256_pair_dense_weight(
     pair_kind: str,
     rate_axis: str,
     mcg: torch.Tensor | int | None = None,
+    mul1: torch.Tensor | int | None = None,
     mul1_e4m3: torch.Tensor | int | None = None,
     codebook: str | None = LUT_E4M3,
     params_dtype: torch.dtype = torch.float16,
@@ -2307,6 +2392,15 @@ def prepare_trellis256_pair_dense_weight(
                 else torch.tensor(mcg, dtype=torch.uint32, device=device)
             )
         ),
+        mul1=(
+            mul1
+            if isinstance(mul1, torch.Tensor)
+            else (
+                None
+                if mul1 is None
+                else torch.tensor(mul1, dtype=torch.uint32, device=device)
+            )
+        ),
         mul1_e4m3=(
             mul1_e4m3
             if isinstance(mul1_e4m3, torch.Tensor)
@@ -2345,6 +2439,7 @@ def prepare_trellis256_pair_dense_weight(
         trellis_bits=3,
         trellis_codebook=normalized_codebook,
         mcg=mcg if isinstance(mcg, torch.Tensor) else None,
+        mul1=mul1 if isinstance(mul1, torch.Tensor) else None,
         mul1_e4m3=(mul1_e4m3 if isinstance(mul1_e4m3, torch.Tensor) else None),
         trellis_pair_kind=pair_kind,
         trellis_rate_axis=rate_axis,
@@ -2395,6 +2490,8 @@ def _finalize_prepared_trellis_weights(
     fc1_pair_modes: torch.Tensor | None,
     fc2_pair_modes: torch.Tensor | None,
     intermediate_hadamard: bool = False,
+    fc1_cpu_descriptors: torch.Tensor | None = None,
+    fc2_cpu_descriptors: torch.Tensor | None = None,
 ) -> PreparedW4A16MoeWeights:
     """Shared validation and construction tail of the trellis preparers."""
 
@@ -2459,6 +2556,35 @@ def _finalize_prepared_trellis_weights(
     ):
         raise ValueError("workspace must be contiguous int32 on the weight device")
 
+    from .kernel.config import (
+        TrellisCompactSpanBinding,
+        _bind_p33_p43_descriptor_span,
+    )
+
+    norm_fc1_pk = None if fc1_pair_kind is None else str(fc1_pair_kind).upper()
+    norm_fc2_pk = None if fc2_pair_kind is None else str(fc2_pair_kind).upper()
+    fc1_compact_span: TrellisCompactSpanBinding | None = None
+    fc2_compact_span: TrellisCompactSpanBinding | None = None
+    if norm_fc1_pk == "P33_P43" and fc1_pair_modes is not None:
+        fc1_pair_modes, fc1_compact_span = _bind_p33_p43_descriptor_span(
+            fc1_pair_modes,
+            num_experts=num_experts,
+            size_k=hidden_size,
+            size_n=2 * intermediate_size,
+            projection_major=True,
+            name="fc1 P33_P43 descriptors",
+            cpu_descriptors=fc1_cpu_descriptors,
+        )
+    if norm_fc2_pk == "P33_P43" and fc2_pair_modes is not None:
+        fc2_pair_modes, fc2_compact_span = _bind_p33_p43_descriptor_span(
+            fc2_pair_modes,
+            num_experts=num_experts,
+            size_k=intermediate_size,
+            size_n=hidden_size,
+            projection_major=False,
+            name="fc2 P33_P43 descriptors",
+            cpu_descriptors=fc2_cpu_descriptors,
+        )
     global_scale = torch.ones((num_experts,), dtype=torch.float32, device=device)
     return PreparedW4A16MoeWeights(
         w13=w13.view(torch.int32) if w13.dtype == torch.int16 else w13,
@@ -2492,6 +2618,8 @@ def _finalize_prepared_trellis_weights(
             down_svh=down_svh,
             intermediate_hadamard=intermediate_hadamard,
             tile_config=tile_config,
+            fc1_compact_span=fc1_compact_span,
+            fc2_compact_span=fc2_compact_span,
         ),
     )
 

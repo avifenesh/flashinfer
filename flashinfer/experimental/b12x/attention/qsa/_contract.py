@@ -28,6 +28,7 @@ from ...preparation.types import (
     plan_from_handle,
     require_prepared,
 )
+from ..paged._controls import use_selected_forward_fp8
 from ._tuning import (
     QsaConfig,
     QsaQuery,
@@ -43,6 +44,11 @@ from ._sparse_gqa_cute_config import (
 
 _ALIGN_BYTES = 256
 _SCORE_WORKSPACE_LIMIT_BYTES = 128 * 1024 * 1024
+# The byte budget controls score width. Keep the row cap fixed so a larger
+# budget buys columns. At 128 MiB, 2048 vs 4096 rows fit 16384 vs 8192 FP32
+# scores each. With a 512-group carry that's 5 vs 9 chunks for 65536 groups.
+# Both the temporary merge and stable pairs cost rows * 512 * 8 bytes each
+# (8 vs 16 MiB). Smaller slices trade more row launches for wider scores.
 _MAX_WORKSPACE_Q_ROWS = 2048
 _MIN_TOPK_WORKSPACE_BYTES = 1024 * 1024
 _STABLE_TOPK_BLOCK = 512
@@ -87,7 +93,7 @@ def _supports_chunk0_stripe(
     return (
         int(group_offset) == 0
         and int(dcp_size) == 1
-        # The stripe kernel only runs on full slices at the current row cap.
+        # Independent of the workspace cap. Short groups-only tails use stabilization.
         and int(chunk_rows) >= 2048
         and int(group_count) >= 4096
     )
@@ -959,7 +965,6 @@ def _scratch_layout(
     *,
     split_cta_cap: int = 0,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
-    # Bound row scratch so long prefills retain space for score columns and the top-k carry.
     workspace_q_rows = min(int(caps.max_q_rows), _MAX_WORKSPACE_Q_ROWS)
     score_width_limit = max(
         1,
@@ -1358,6 +1363,13 @@ def _require_runtime_abi(
 def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> QsaQuery:
     abi = _abi_from_invocation(caps, invocation)
     return QsaQuery(
+        selected_forward_fp8=caps.dcp_size == 1
+        and use_selected_forward_fp8(
+            fp8_kv=caps.kv_format == "float8_e4m3fn",
+            head_dim=caps.head_dim,
+            q_heads=caps.q_heads,
+            kv_heads=caps.kv_heads,
+        ),
         q_dtype=str(caps.dtype).removeprefix("torch."),
         kv_dtype=caps.kv_format,
         q_heads=caps.q_heads,
@@ -1418,6 +1430,7 @@ def _materialize(
                 "qsa.scratch",
                 nbytes=layout.total_nbytes,
                 device=caps.device,
+                alignment=16,
             ),
         ),
     )
@@ -1642,6 +1655,7 @@ def compile_qsa(
             request_ids=request_ids,
             selected_positions=selected[:rows],
             direct_kv_warps=config.sparse_gqa_direct_kv_warps,
+            selected_forward_fp8=query.selected_forward_fp8,
             return_lse=caps.dcp_size > 1,
             key_scales=main_k_scales,
             value_scales=main_v_scales,
@@ -1658,6 +1672,7 @@ def compile_qsa(
                 request_ids=request_ids,
                 selected_positions=draft_selected,
                 direct_kv_warps=config.sparse_gqa_direct_kv_warps,
+                selected_forward_fp8=query.selected_forward_fp8,
                 return_lse=caps.dcp_size > 1,
                 key_scales=main_k_scales,
                 value_scales=main_v_scales,
@@ -2791,6 +2806,23 @@ def _qsa_decode_impl(
     )
     stable_topk_blocks = math.ceil(int(score_workspace_width) / _STABLE_TOPK_BLOCK)
     stable_offset = int(topk_offset_bytes)
+    # The prepared top-k copy can issue 16-byte loads. Put its buffers
+    # first so an odd number of 8-byte count pairs cannot shift them.
+    # Both supported group budgets (512 and 2048) keep each row aligned.
+    stable_values = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.float32,
+    )
+    stable_offset += work_rows * group_budget * torch.float32.itemsize
+    stable_ids = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.int32,
+    )
+    stable_offset += work_rows * group_budget * torch.int32.itemsize
     stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
     tie_counts = _scratch_view(
         scratch,
@@ -2806,20 +2838,6 @@ def _qsa_decode_impl(
         dtype=torch.int32,
     )
     stable_offset += stable_count_nbytes
-    stable_values = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.float32,
-    )
-    stable_offset += work_rows * group_budget * torch.float32.itemsize
-    stable_ids = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.int32,
-    )
-    stable_offset += work_rows * group_budget * torch.int32.itemsize
     thresholds = _scratch_view(
         scratch,
         offset_bytes=stable_offset,

@@ -700,12 +700,14 @@ def test_v41_mapped_decode_replay_rejects_invalid_slots(
 def test_v41_bf16_extend_mg2_matches_mg1_and_reference_across_boundaries(
     swa_width, indexed_width, mla_session
 ):
+    from b12x._lib.utils.device import get_active_sm_count
     from b12x.attention._shared.mla.compressed_reference import (
         pack_deepseek_v41_cache_reference,
     )
 
     device = require_sm120()
     rows, heads = 9, 64
+    mg2_planned_rows = max(rows, 1 + get_active_sm_count(device) // (heads // 16))
     generator = torch.Generator(device=device).manual_seed(
         4109 + swa_width + indexed_width
     )
@@ -760,7 +762,7 @@ def test_v41_bf16_extend_mg2_matches_mg1_and_reference_across_boundaries(
         compressed_sparse_mla.Caps(
             device=device,
             num_q_heads=heads,
-            max_q_rows=rows,
+            max_q_rows=mg2_planned_rows,
             max_width=swa_width + indexed_width,
             swa_width=swa_width,
             indexed_width=indexed_width,
@@ -799,6 +801,7 @@ def test_v41_bf16_extend_mg2_matches_mg1_and_reference_across_boundaries(
         run_64.update(indexed_k_cache=indexed, indexed_page_size=64)
 
     binding_64, _ = _prepare_binding(mla_session, plan_64, bind_64, run_64, out_64)
+    assert plan_64._prepared.state.launch[0]._b12x_prefill_mg_partition == (2, 64, 0)
 
     # Also prepare a 16-head (mg_n_hg=1) plan to check bit-exact equivalence across all 4 head shards.
     q_16_init = q[:, :16].contiguous()
@@ -1564,12 +1567,14 @@ def test_v41_bf16_mg2_3buf_smem_and_schedule_invariants() -> None:
 @torch.inference_mode()
 def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> None:
     """Exercise DSV4.1 BF16 MG2 (32 heads/CTA) 3-buf KV wraparound and XV branches."""
+    from b12x._lib.utils.device import get_active_sm_count
     from b12x.attention._shared.mla.compressed_reference import (
         pack_deepseek_v41_cache_reference,
     )
 
     device = require_sm120()
     heads, page_size = 32, 64
+    mg2_planned_rows = max(14, 1 + get_active_sm_count(device) // (heads // 16))
     swa_width, indexed_width = 256, 384
     # Cover M=0..4 x E=0..6, partial tails, empty row, and all-invalid middle tiles.
     row_specs = [
@@ -1644,7 +1649,7 @@ def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> No
     caps = compressed_sparse_mla.Caps(
         device=device,
         num_q_heads=heads,
-        max_q_rows=rows,
+        max_q_rows=mg2_planned_rows,
         max_width=swa_width + indexed_width,
         swa_width=swa_width,
         indexed_width=indexed_width,
@@ -1695,6 +1700,7 @@ def test_v41_bf16_extend_3buf_wraparound_and_partial_validity(mla_session) -> No
         lse_scale="natural",
     )
     binding, _ = _prepare_binding(mla_session, plan, bind_args, run_args, output)
+    assert plan._prepared.state.launch[0]._b12x_prefill_mg_partition == (2, 32, 0)
 
     # Also prepare a 16-head (mg_n_hg=1, 2-buf) plan to check bit-exact parity.
     q_16_init = q[:, :16].contiguous()
@@ -2238,16 +2244,18 @@ def test_dsv41_bf16_prefill_fused_mxfp8_wo_validation(
 
 
 @pytest.mark.parametrize(
-    ("compute_mode", "heads", "groups", "hpg", "m_rows", "has_indexed"),
+    ("compute_mode", "v41_override", "heads", "groups", "hpg", "m_rows", "has_indexed"),
     [
-        ("bf16", 64, 8, 8, 128, True),
-        ("auto", 64, 8, 8, 128, True),
-        ("bf16", 16, 2, 8, 64, True),
-        ("bf16", 24, 3, 8, 129, False),
+        ("bf16", None, 64, 8, 8, 128, True),
+        ("auto", None, 64, 8, 8, 128, True),
+        ("auto", "fp8", 64, 8, 8, 128, True),
+        ("bf16", None, 16, 2, 8, 64, True),
+        ("bf16", None, 24, 3, 8, 129, False),
     ],
 )
 def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
     compute_mode: str,
+    v41_override: str | None,
     heads: int,
     groups: int,
     hpg: int,
@@ -2367,6 +2375,17 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
         mode="extend",
         compute_mode=compute_mode,
     )
+
+    mla_override = (
+        mla.SparseMlaConfig(
+            max_chunks_per_row=1,
+            split_chunk_size=1,
+            single_pass=True,
+            v41_compute_mode=v41_override,
+        )
+        if v41_override is not None
+        else None
+    )
     mla_ref_plan = mla.plan(
         mla.Caps(**mla_base_caps, fused_mxfp8_wo=False),
         invocation=mla.invocation_from_tensors(
@@ -2376,6 +2395,7 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
             attn_sink=sink,
             out=bf16_attended,
         ),
+        override=mla_override,
     )
     mla_fused_plan = mla.plan(
         mla.Caps(**mla_base_caps, fused_mxfp8_wo=True),
@@ -2389,6 +2409,7 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
             cos_sin_cache=cos_sin,
             mxfp8_heads_per_group=hpg,
         ),
+        override=mla_override,
     )
 
     wo_caps = wo.Caps(
@@ -2497,6 +2518,15 @@ def test_compressed_sparse_mla_prepared_fused_mxfp8_wo_e2e_parity_and_graph(
                 wo_preq_plan.request(name="wo_preq", prepare_call=prep_wo_preq),
             )
         )
+        if v41_override is not None:
+            assert mla_ref_plan.selection.config.v41_compute_mode == v41_override
+            assert mla_fused_plan.selection.config.v41_compute_mode == v41_override
+        elif compute_mode == "auto" and torch.cuda.get_device_capability(device) in (
+            (12, 0),
+            (12, 1),
+        ):
+            assert mla_ref_plan.selection.config.v41_compute_mode == "bf16"
+            assert mla_fused_plan.selection.config.v41_compute_mode == "bf16"
         (mla_ref_spec,) = mla_ref_plan.scratch_specs()
         (mla_fused_spec,) = mla_fused_plan.scratch_specs()
         (wo_ref_spec,) = wo_ref_plan.scratch_specs()

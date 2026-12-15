@@ -19,6 +19,7 @@ from .tile_policy import select_tile
 __all__ = [
     "P8_GROUPED_M16_1PLANE_MIN_INTERMEDIATE",
     "P8ProgramSpec",
+    "arm_capabilities",
     "arm_key",
     "grouped_m32_uses_m16_1plane",
     "launch_spec",
@@ -88,10 +89,17 @@ class P8ProgramSpec:
     fc1_broadcast_a: bool
 
     def __post_init__(self) -> None:
+        from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
+
+        canonical_bits: int | None = None
+        if self.trellis_bits is not None:
+            canonical_bits = int(
+                normalize_trellis_bits(self.trellis_bits, allowed=(2, 3, 4, 5))
+            )
         if self.rate_set is None:
-            if self.trellis_bits is None:
+            if canonical_bits is None:
                 raise ValueError("P8ProgramSpec requires rate_set or trellis_bits")
-            normalized = normalize_rate_set((f"k{int(self.trellis_bits)}",))
+            normalized = normalize_rate_set((f"k{canonical_bits}",))
         else:
             normalized = normalize_rate_set(self.rate_set)
         if len(normalized) > 1 and "k5" in normalized:
@@ -257,7 +265,7 @@ def launch_spec(
     return replace(
         spec,
         rp2_direct_tile_m=config.direct_tile_m,
-        grouped_tile_m=config.grouped_tile_m or spec.grouped_tile_m,
+        grouped_tile_m=spec.grouped_tile_m or config.grouped_tile_m,
         rp2_stride=config.rp2_stride,
         fc1_pipeline_stages=config.fc1_pipeline_stages,
         fc1_warps=config.fc1_warps,
@@ -315,6 +323,43 @@ def grouped_m32_uses_m16_1plane(spec: P8ProgramSpec) -> bool:
         per_expert_rates=len(getattr(spec, "rate_set", ()) or ()) > 1,
         intermediate=int(getattr(spec, "intermediate", 0)),
     )
+
+
+def arm_capabilities(
+    spec: P8ProgramSpec,
+    *,
+    small_m: bool,
+    materialized: bool,
+    tile_m: int,
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_rp2, is_m16_1plane, is_m64_prefill)`` for a P8 arm."""
+
+    per_expert_rates = len(getattr(spec, "rate_set", ()) or ()) > 1
+    is_rp2 = bool(
+        small_m
+        and spec.full_coupled
+        and spec.p8_input_rowpack
+        and spec.fc1_broadcast_a
+        and per_expert_rates
+        and tile_m == 16
+    )
+    is_m16_1plane = bool(
+        not small_m
+        and materialized
+        and tile_m == 32
+        and grouped_m32_uses_m16_1plane(spec)
+    )
+    is_m64_prefill = bool(
+        not small_m
+        and materialized
+        and tile_m == 64
+        and spec.full_coupled
+        and per_expert_rates
+        and spec.deterministic_output
+        and not spec.p8_down_remainder
+        and spec.compact_input_storage
+    )
+    return is_rp2, is_m16_1plane, is_m64_prefill
 
 
 def arm_key(

@@ -128,7 +128,9 @@ def _dense_autotune_geometry(query, device):
         and query.group_width % 128 == 0
         and (query.groups * query.rank) % 128 == 0
         and query.rank >= 64
+        and query.rank % 8 == 0
         and query.hidden >= 64
+        and query.hidden % 8 == 0
     ):
         return None
     import cutlass
@@ -404,6 +406,11 @@ def _validate_query(query, device):
         raise ValueError("tiled WO-A requires four packed 1024-by-4096 weight groups")
     if query.wo_b_tiled and (query.hidden, query.groups * query.rank) != (4096, 4096):
         raise ValueError("tiled WO-B requires the packed 4096-by-4096 weight layout")
+    if query.groups > 1 and (query.rank * 2) % 16 != 0:
+        raise ValueError(
+            "grouped WO-A requires a 16-byte-aligned rank row stride "
+            f"(rank % 8 == 0 for {query.dtype}); got groups={query.groups}, rank={query.rank}"
+        )
     if query.operation not in ("plain", "inv_rope", "prequantized"):
         raise ValueError("WO operation must be plain, inv_rope, or prequantized")
     if query.operation == "inv_rope" and (
@@ -421,6 +428,7 @@ def _validate_query(query, device):
 
 
 def _validate(query, config, device):
+    _validate_query(query, device)
     if not isinstance(config, WoProjectionConfig) or config.backend not in (
         "mxfp8",
         "a16_tc_gemv",
@@ -707,7 +715,6 @@ def _sm121_dense_default_config(query, device, dense_geo):
         and query.rank % 32 == 0
         and query.groups * query.rank >= 4096
         and query.hidden >= 3712
-        and query.hidden % 8 == 0
         and a_256_ctas >= 2 * sm_count
         and b_256_ctas >= 2 * sm_count
         and (128, 256) in dense_geo["a_tiles"]
@@ -788,6 +795,7 @@ def _sm121_dense_default_config(query, device, dense_geo):
 
 
 def _default(query, device):
+    _validate_query(query, device)
     use_inv_rope_a16 = (
         _a16_tc_gemv_eligible(query, device)
         and not query.dynamic_tokens
@@ -1143,54 +1151,93 @@ def _parameters(query, device):
         if (dense_geo is not None and dense_geo["allow_preserve_raster"])
         else (None,)
     )
+    values = {
+        "backend": backends,
+        "decode_tile_n": all_tiles,
+        "wo_a_split_k": a16_splits if a16_ok else (1,),
+        "wo_a_warps": (4, 8) if a16_ok else (4,),
+        "wo_b_warps": (4, 8) if a16_ok else (4,),
+        "wo_a_mma_tiler_mn": (
+            dense_geo["a_tiles"] if dense_geo is not None else (None,)
+        ),
+        "wo_b_mma_tiler_mn": (
+            dense_geo["b_tiles"] if dense_geo is not None else (None,)
+        ),
+        "wo_a_tile_k": dense_geo["a_tile_ks"] if dense_geo is not None else (None,),
+        "wo_b_tile_k": dense_geo["b_tile_ks"] if dense_geo is not None else (None,),
+        "wo_a_swap_ab": (
+            (False, True)
+            if (dense_geo is not None and dense_geo["a_swap_tiles"])
+            else (False,)
+        ),
+        "wo_b_swap_ab": (
+            (False, True)
+            if (dense_geo is not None and dense_geo["b_swap_tiles"])
+            else (False,)
+        ),
+        "wo_a_evict_first": (False, True) if dense_geo is not None else (False,),
+        "wo_b_evict_first": (False, True) if dense_geo is not None else (False,),
+        "wo_a_large_m_unroll": a_unroll_vals,
+        "wo_b_large_m_unroll": b_unroll_vals,
+        "wo_a_preserve_raster": a_pr_vals,
+        "wo_b_preserve_raster": b_pr_vals,
+        "wo_a_prefill_variant": (
+            (None, *a_pv_active)
+            if (race_wo_variants and (128, 256) in dense_geo["a_tiles"])
+            else (None,)
+        ),
+        "wo_b_prefill_variant": (
+            (None, *b_pv_active)
+            if (race_wo_variants and (128, 256) in dense_geo["b_tiles"])
+            else (None,)
+        ),
+        "programmatic_serialization": (
+            (False, True) if dense_geo is not None else (False,)
+        ),
+    }
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
+
+    eff_preds: list = [prefer_a16, compact_dense_search]
+    high_sm = _is_high_sm_sm120_device(device)
+    if high_sm and dense_geo is not None and query.max_tokens >= 512:
+        compact_a_tiles = tuple(
+            t for t in dense_geo["a_tiles"] if t in ((128, 128), (128, 256))
+        )
+        compact_b_tiles = tuple(
+            t for t in dense_geo["b_tiles"] if t in ((128, 128), (128, 256))
+        )
+        lock_a_tk64 = 64 in dense_geo["a_tile_ks"]
+        lock_b_tk64 = 64 in dense_geo["b_tile_ks"]
+        drop_a_v15_421 = len(a_pv_active) > 1 and "v15_421_dp" in a_pv_active
+
+        def compact_wo_prefill(choice):
+            if choice["backend"] != "mxfp8":
+                return True
+            if compact_a_tiles and choice["wo_a_mma_tiler_mn"] not in compact_a_tiles:
+                return False
+            if compact_b_tiles and choice["wo_b_mma_tiler_mn"] not in compact_b_tiles:
+                return False
+            if lock_a_tk64 and choice["wo_a_tile_k"] != 64:
+                return False
+            if lock_b_tk64 and choice["wo_b_tile_k"] != 64:
+                return False
+            if choice["wo_a_swap_ab"] or choice["wo_b_swap_ab"]:
+                return False
+            if choice["programmatic_serialization"]:
+                return False
+            if drop_a_v15_421 and choice["wo_a_prefill_variant"] == "v15_421_dp":
+                return False
+            return True
+
+        default_payload = asdict(_default(query, device))
+        if compact_wo_prefill(default_payload):
+            eff_preds.append(compact_wo_prefill)
+
     return ParameterSpace.create(
         TUNING.knobs,
-        values={
-            "backend": backends,
-            "decode_tile_n": all_tiles,
-            "wo_a_split_k": a16_splits if a16_ok else (1,),
-            "wo_a_warps": (4, 8) if a16_ok else (4,),
-            "wo_b_warps": (4, 8) if a16_ok else (4,),
-            "wo_a_mma_tiler_mn": (
-                dense_geo["a_tiles"] if dense_geo is not None else (None,)
-            ),
-            "wo_b_mma_tiler_mn": (
-                dense_geo["b_tiles"] if dense_geo is not None else (None,)
-            ),
-            "wo_a_tile_k": dense_geo["a_tile_ks"] if dense_geo is not None else (None,),
-            "wo_b_tile_k": dense_geo["b_tile_ks"] if dense_geo is not None else (None,),
-            "wo_a_swap_ab": (
-                (False, True)
-                if (dense_geo is not None and dense_geo["a_swap_tiles"])
-                else (False,)
-            ),
-            "wo_b_swap_ab": (
-                (False, True)
-                if (dense_geo is not None and dense_geo["b_swap_tiles"])
-                else (False,)
-            ),
-            "wo_a_evict_first": (False, True) if dense_geo is not None else (False,),
-            "wo_b_evict_first": (False, True) if dense_geo is not None else (False,),
-            "wo_a_large_m_unroll": a_unroll_vals,
-            "wo_b_large_m_unroll": b_unroll_vals,
-            "wo_a_preserve_raster": a_pr_vals,
-            "wo_b_preserve_raster": b_pr_vals,
-            "wo_a_prefill_variant": (
-                (None, *a_pv_active)
-                if (race_wo_variants and (128, 256) in dense_geo["a_tiles"])
-                else (None,)
-            ),
-            "wo_b_prefill_variant": (
-                (None, *b_pv_active)
-                if (race_wo_variants and (128, 256) in dense_geo["b_tiles"])
-                else (None,)
-            ),
-            "programmatic_serialization": (
-                (False, True) if dense_geo is not None else (False,)
-            ),
-        },
+        values=values,
         predicates=(eligible,),
-        efficiency_predicates=(prefer_a16, compact_dense_search),
+        efficiency_predicates=tuple(eff_preds),
         autotune_effort=query.autotune_effort,
     )
 
@@ -1295,7 +1342,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=16,
+    candidate_contract_version=17,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
 )

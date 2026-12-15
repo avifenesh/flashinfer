@@ -255,6 +255,7 @@ def test_public_capability_flags_replace_source_sniffing():
     assert blockscaled.SUPPORTS_DENSE_ROPE_EPILOGUE is True
     assert blockscaled.SUPPORTS_K_ALIGNMENT_64 is True
     assert blockscaled.SUPPORTS_SWIGLU_QUANTIZE_ROWS is True
+    assert blockscaled.SUPPORTS_SWIGLU_QUANT_MTAIL_127 is True
     assert isinstance(roce.PROXY_ABI_VERSION, int) and roce.PROXY_ABI_VERSION >= 1
     assert callable(gdn_decode.plan_kda_fused_verify)
 
@@ -317,6 +318,23 @@ def test_public_boundary_exports_persistent():
     from b12x.moe import persistent
 
     expected_persistent = (
+        "META",
+        "Binding",
+        "PERSISTENT_KINDS",
+        "PersistentConfig",
+        "PersistentQuery",
+        "Plan",
+        "bind",
+        "clear_caches",
+        "describe_p8_persistent_contract",
+        "inbox_nbytes_for_query",
+        "is_supported",
+        "plan",
+        "prepared_trellismx_ffn_out",
+        "prepared_w4a8_ffn_out",
+        "run",
+        "supports",
+        "workspace_nbytes_for_query",
         "PERSISTENT_FFN_HIDDEN",
         "PERSISTENT_FFN_MAX_ROWS",
         "PERSISTENT_FFN_SUPPORTED_INTERS",

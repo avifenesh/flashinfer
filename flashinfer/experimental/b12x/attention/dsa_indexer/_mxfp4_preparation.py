@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import os
 from types import MappingProxyType, SimpleNamespace
 
 import cutlass.cute as cute
@@ -316,6 +315,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
         device_compute_capability,
         multiquery_ctas,
         multiquery_q_tile,
+        query_tuning_width,
     )
 
     if sms is None:
@@ -325,6 +325,7 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     )
     if replace(fused, mxfp4_mq_q_tile=0) != default_cfg:
         return None
+    tuning_width = query_tuning_width(query)
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
     q_tile = (
@@ -333,17 +334,17 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
         else multiquery_q_tile(
             query.max_q_rows,
             query.num_q_heads,
-            width=width,
+            width=tuning_width,
             sms=sms,
             num_requests=num_requests,
             request_aligned=req_aligned,
             compute_capability=device_compute_capability(device),
         )
     )
-    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
-            width,
+            tuning_width,
             sms,
             q_tile,
             num_groups=num_requests if req_aligned and q_tile <= 6 else None,
@@ -353,34 +354,51 @@ def _multiquery_dense_spec(query, config, device, *, sms: int | None = None):
     return (q_tile, ctas)
 
 
-def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = None):
-    """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
-    if not query.candidate_topk_blocks or query.max_q_rows < 2:
-        return None
+def _multiquery_hierarchical_eligible(query, device) -> bool:
+    """Return whether ``query`` qualifies for the direct multi-query Layer-20 path."""
+    from ._mxfp4_tuning import is_sm120_device
+
+    sm120_small_q = is_sm120_device(device)
+    if not query.candidate_topk_blocks or query.max_q_rows < (
+        1 if sm120_small_q else 2
+    ):
+        return False
     if (
-        query.max_q_rows < 16
+        not sm120_small_q
+        and query.max_q_rows < 16
         and _single_row_page_table(query)
         and not _explicit_request_page_table(query)
     ):
-        return None
+        return False
     width = query.max_page_table_width * query.page_size
     max_blocks = max(1, (width + 7) // 8)
     # Keep direct uint16 block-max buffer bounded (<= 1M context / 131072 blocks
     # and <= 128 MiB total uint16 scratch); larger capacities fall back to the
     # bounded streaming HierarchicalFusedMXFP4 path.
-    if max_blocks > _MAX_MQ_HIER_BLOCKS or (
-        query.max_q_rows * max_blocks > _MAX_MQ_HIER_BLOCK_ELEMENTS
-    ):
+    return (
+        max_blocks <= _MAX_MQ_HIER_BLOCKS
+        and query.max_q_rows * max_blocks <= _MAX_MQ_HIER_BLOCK_ELEMENTS
+    )
+
+
+def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = None):
+    """Return ``(q_tile, ctas, max_blocks)`` for direct multi-query Layer-20 path."""
+    if not _multiquery_hierarchical_eligible(query, device):
         return None
     from ._mxfp4_tuning import (
         default_ctas,
         device_compute_capability,
         multiquery_ctas,
         multiquery_q_tile,
+        query_tuning_width,
     )
+
+    width = query.max_page_table_width * query.page_size
+    max_blocks = max(1, (width + 7) // 8)
 
     if sms is None:
         sms = effective_device_sms(query, device)
+    tuning_width = query_tuning_width(query)
     num_requests = _query_num_requests(query)
     req_aligned = _query_request_aligned(query)
     fused = config.mxfp4
@@ -390,7 +408,7 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
         else multiquery_q_tile(
             query.max_q_rows,
             query.num_q_heads,
-            width=width,
+            width=tuning_width,
             hierarchical=True,
             sms=sms,
             num_requests=num_requests,
@@ -398,10 +416,10 @@ def _multiquery_hierarchical_spec(query, config, device, *, sms: int | None = No
             compute_capability=device_compute_capability(device),
         )
     )
-    if fused.ctas_per_row == default_ctas(query.max_q_rows, width, sms):
+    if fused.ctas_per_row == default_ctas(query.max_q_rows, tuning_width, sms):
         ctas = multiquery_ctas(
             query.max_q_rows,
-            width,
+            tuning_width,
             sms,
             q_tile,
             hierarchical=True,
@@ -587,7 +605,9 @@ def workspace_layout(
     return FusedMXFP4Layout(caps, tuple(views), offset + 255)
 
 
-def _ordinary_arguments(values, views, score_width, ordered_output):
+def _ordinary_arguments(
+    values, views, score_width, ordered_output, *, dynamic_1d: bool = True
+):
     from .kernel import _to_kernel_tensor
 
     lengths = values["cache_lengths"]
@@ -635,11 +655,11 @@ def _ordinary_arguments(values, views, score_width, ordered_output):
     )
     alignments = (1, 2, 16, 1, 4, 4, 4, 4, 4, 4, 16, 16, 16)
     args = tuple(
-        _to_kernel_tensor(t, d, assumed_align=a)
+        _to_kernel_tensor(t, d, assumed_align=a, dynamic_1d=dynamic_1d)
         for t, d, a in zip(tensors, dtypes, alignments, strict=True)
     )
     operands = tuple(
-        _to_kernel_tensor(t, d, assumed_align=a)
+        _to_kernel_tensor(t, d, assumed_align=a, dynamic_1d=dynamic_1d)
         for t, d, a in (
             (values["q_scales"], Uint8, 1),
             (values["active_width"], Int32, 4),
@@ -889,6 +909,7 @@ def _compile_multiquery_dense(
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
 ):
+    from ._mxfp4_tuning import query_tuning_width
     from .mxfp4 import (
         MultiQueryFusedMXFP4,
         dsa_hier_prefilter_enabled,
@@ -903,8 +924,8 @@ def _compile_multiquery_dense(
     prefilter = dsa_hier_prefilter_enabled()
     long_ctx_uncap = dsa_small_group_long_ctx_uncap_enabled()
     eff_sms = int(facts.get("effective_sms", 0) or 0)
-    # Wave 32-3B: For q_tile >= 10 (heads <= 32), prefer pack4b (carry_cap=1664
-    # at q_tile=11, 2-tile BAR.SYNC skip, 1x STS.32) whenever max_cta_span <= 65536
+    # For q_tile >= 10 (heads <= 32), prefer pack4b (carry_cap=1664 at
+    # q_tile=11, 2-tile BAR.SYNC skip, 1x STS.32) whenever max_cta_span <= 65536
     # (up to 256K raw context at ctas=2), and fall back cleanly to carry5b
     # (24-bit carry, carry_cap=1328) beyond 256K where pack4b would overflow.
     pack4b_kw: dict[str, bool] = {}
@@ -914,7 +935,7 @@ def _compile_multiquery_dense(
         and int(query.num_q_heads) <= 32
         and dsa_mq_pack4b_enabled()
     ):
-        width = int(query.max_page_table_width) * int(query.page_size)
+        width = query_tuning_width(query)
         total_tiles16 = (width + 15) // 16
         max_cta_span = ((total_tiles16 + int(ctas) - 1) // int(ctas)) * 16
         if max_cta_span <= 65536:
@@ -987,6 +1008,7 @@ def _compile_multiquery_dense(
         *(("reverse_scan",) if obj.reverse_scan else ()),
         *(("kload_opt",) if obj.k_prefetch else ()),
         *(("kload_batch",) if obj.kload_batch else ()),
+        *(("blk1024_kpref_batch",) if obj.blk1024_kpref_batch else ()),
         *(("const_evict_false",) if obj.const_evict_false else ()),
         *(("nat_align",) if use_nat_align else ()),
         *(("fast_index",) if obj.fast_index else ()),
@@ -1042,6 +1064,7 @@ def _compile_multiquery_hierarchical(
     p1_splits: int = 1,
     specialize_pool_vec_aligned: bool = False,
     hoist_qs_scales: bool = True,
+    hier_port_w309: bool | None = None,
 ):
     from .hierarchical_fused import (
         MultiQueryHierarchicalMXFP4,
@@ -1075,6 +1098,7 @@ def _compile_multiquery_hierarchical(
         long_ctx_uncap=long_ctx_uncap,
         specialize_pool_vec_aligned=specialize_pool_vec_aligned,
         hoist_qs_scales=hoist_qs_scales,
+        hier_port_w309=hier_port_w309,
     )
     dtypes = (
         Uint8,
@@ -1185,11 +1209,14 @@ def _compile_hierarchical(query, config, facts):
         Int64(1),
         current_cuda_stream(),
     )
+    # HierarchicalFusedMXFP4 is pointer-only with runtime rows/widths/strides;
+    # only (num_q_heads, page_size, ctas_per_row) affect compiled code.
+    hier_spec_key = (query.num_q_heads, query.page_size, config.mxfp4.ctas_per_row)
     local = b12x_compile(
         obj.local,
         *args,
         compile_spec=KernelCompileSpec.from_key(
-            "attention.indexer.mxfp4_hierarchical_local", 5, (facts.to_dict(),)
+            "attention.indexer.mxfp4_hierarchical_local", 6, hier_spec_key
         ),
     )
     merge = None
@@ -1200,7 +1227,7 @@ def _compile_hierarchical(query, config, facts):
             Int32(query.max_q_rows),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.indexer.mxfp4_hierarchical_merge", 3, (facts.to_dict(),)
+                "attention.indexer.mxfp4_hierarchical_merge", 4, hier_spec_key
             ),
         )
     return local, merge
@@ -1210,16 +1237,11 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from .mxfp4 import dsa_hier_prefilter_enabled, dsa_mq_merge_split_enabled
 
-    key = (
+    return (
         dsa_hier_prefilter_enabled(),
         dsa_mq_merge_split_enabled(),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
     )
-    if "B12X_DSA_INDEXER_PDL" in os.environ:
-        return (
-            *key,
-            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
-        )
-    return key
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)
@@ -1276,7 +1298,7 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     facts_payload = {
         "constructor": FrozenMapping(kwargs),
         "effective_sms": eff_sms,
-        "max_rows": query.max_q_rows,
+        "dedup_rows": True,
         "hierarchical": bool(query.candidate_topk_blocks),
         "multiquery_dense": mq_dense,
         "multiquery_hierarchical": mq_hier,
@@ -1296,6 +1318,8 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
     with torch.cuda.device(ordinal), FakeTensorMode(), compile_only_launches():
         if query.candidate_topk_blocks:
             if mq_hier is not None:
+                from ._mxfp4_tuning import is_sm120_device
+
                 q_tile, _, _ = mq_hier
                 eff_ctas, weighted_split, launch_ctas, p1_splits = mq_dispatch
                 local, merge = _compile_multiquery_hierarchical(
@@ -1309,6 +1333,9 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
                     p1_splits=p1_splits,
                     specialize_pool_vec_aligned=mq_spec_pool_aligned,
                     hoist_qs_scales=mq_hoist_qs,
+                    hier_port_w309=None
+                    if (is_sm120_device(detected) or q_tile >= 5)
+                    else False,
                 )
             else:
                 local, merge = _compile_hierarchical(query, config, facts)
@@ -1381,30 +1408,38 @@ def compile_fused_mxfp4(query_payload, config_payload, ordinal):
             fused = b12x_compile(
                 kernel,
                 *_ordinary_arguments(
-                    values, runtime.scratch, width, config.mxfp4.ordered_output
+                    values,
+                    runtime.scratch,
+                    width,
+                    config.mxfp4.ordered_output,
+                    dynamic_1d=True,
                 ),
                 compile_spec=KernelCompileSpec.from_key(
-                    "attention.indexer.fused_indexer", 17, (facts.to_dict(),)
+                    "attention.indexer.fused_indexer", 18, (facts.to_dict(),)
                 ),
             )
             if kernel.merge_in_kernel and not kernel.self_reset:
+                contiguous = kernel.state_words_per_group != _COOP_STATE_WORDS
                 reset = b12x_compile(
                     _FusedStateReset(
-                        rows,
                         kernel.state_words_per_group,
                         _FUSED_COARSE1,
                         _FUSED_STATE_ARRIVAL,
-                        contiguous=kernel.state_words_per_group != _COOP_STATE_WORDS,
+                        contiguous=contiguous,
                     ),
                     _to_kernel_tensor(
-                        runtime.scratch["merge_state"], Int32, assumed_align=16
+                        runtime.scratch["merge_state"],
+                        Int32,
+                        assumed_align=16,
+                        dynamic_1d=True,
                     ),
+                    Int32(rows),
                     Int32(rows),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "attention.indexer.mxfp4_state_reset",
-                        7,
-                        (rows, kernel.state_words_per_group),
+                        8,
+                        (kernel.state_words_per_group, bool(contiguous)),
                     ),
                 )
             if not config.mxfp4.ordered_output:
@@ -1731,7 +1766,11 @@ class MXFP4PreparedState:
                         "16-byte aligned index_k_cache base pointer and page stride"
                     )
             args = _ordinary_arguments(
-                values, runtime.scratch, runtime.score_width, fused.ordered_output
+                values,
+                runtime.scratch,
+                runtime.score_width,
+                fused.ordered_output,
+                dynamic_1d=bool(self.programs.facts.get("dedup_rows", True)),
             )
             if not fused.ordered_output:
                 sort_tensors = (
@@ -1775,7 +1814,13 @@ class MXFP4PreparedState:
             else:
                 if self.programs.reset is not None:
                     run_compiled(
-                        self.programs.reset, (binding.args[12], Int32(rows), stream)
+                        self.programs.reset,
+                        (
+                            binding.args[12],
+                            Int32(rows),
+                            Int32(self.caps.max_q_rows),
+                            stream,
+                        ),
                     )
                 run_compiled(
                     self.programs.fused, (*binding.args[:13], stream, binding.args[14])

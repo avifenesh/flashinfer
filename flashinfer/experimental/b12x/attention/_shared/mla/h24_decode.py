@@ -30,8 +30,11 @@ Supports:
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import dataclass
 import functools
 import threading
+import weakref
 from typing import Literal
 
 import cuda.bindings.driver as cuda
@@ -145,7 +148,7 @@ KERNEL_ID_CW32 = "attention.mla.sm120.decode_h24_cw32"
 KERNEL_ID_ROPE_CW32 = "attention.mla.sm120.decode_h24_rope_cw32"
 KERNEL_ID_SPLIT_CW32 = "attention.mla.sm120.decode_h24_split_swa_cw32"
 KERNEL_ID_ROPE_SPLIT_CW32 = "attention.mla.sm120.decode_h24_rope_split_swa_cw32"
-KERNEL_VERSION = 3
+KERNEL_VERSION = 5
 
 _SPLIT_ARRIVE_CONSTANT = "b12x.attention.mla.h24_decode.split_arrive"
 
@@ -529,8 +532,62 @@ def _normalize_split_arrive(
     return split_arrive
 
 
+_H24_DECODE_LAUNCH_META: dict[
+    int, tuple[weakref.ReferenceType[object], tuple[bool, bool]]
+] = {}
+_H24_DECODE_LAUNCH_META_LOCK = threading.RLock()
+
+
+def _record_h24_decode_meta(
+    program: object, *, fuse_rope: bool, split_angles: bool
+) -> None:
+    meta = (bool(fuse_rope), bool(split_angles))
+    prog_id = id(program)
+
+    def _evict(ref: weakref.ReferenceType[object], key: int = prog_id) -> None:
+        with _H24_DECODE_LAUNCH_META_LOCK:
+            entry = _H24_DECODE_LAUNCH_META.get(key)
+            if entry is not None and entry[0] is ref:
+                _H24_DECODE_LAUNCH_META.pop(key, None)
+
+    try:
+        ref = weakref.ref(program, _evict)
+    except TypeError:
+        return
+    with _H24_DECODE_LAUNCH_META_LOCK:
+        _H24_DECODE_LAUNCH_META[prog_id] = (ref, meta)
+
+
+def _lookup_h24_decode_meta(program: object) -> tuple[bool, bool] | None:
+    with _H24_DECODE_LAUNCH_META_LOCK:
+        entry = _H24_DECODE_LAUNCH_META.get(id(program))
+        if entry is not None and entry[0]() is program:
+            return entry[1]
+    return None
+
+
+@dataclass(frozen=True)
+class H24DecodeLaunch:
+    """Prepared native H24 decode executable handle for direct b12x replay."""
+
+    program: object
+    fuse_rope: bool
+    split_angles: bool = True
+
+    @property
+    def __b12x_programs__(self):
+        return getattr(self.program, "__b12x_programs__", ())
+
+    @property
+    def __b12x_dependencies__(self):
+        return (self.program,)
+
+
 def _normalize_angles(
-    angles: torch.Tensor | None, rows: int
+    angles: torch.Tensor | None,
+    rows: int,
+    *,
+    require_contiguous: bool = False,
 ) -> tuple[torch.Tensor | None, bool]:
     """Validate and normalize optional FP32 rotary angles to ``(angles_2d, split_angles)``."""
     if angles is None:
@@ -542,17 +599,37 @@ def _normalize_angles(
             f"H24 fused Q-RoPE expects FP32 angles for {rows} rows, got {tuple(angles.shape)} {angles.dtype}"
         )
     if angles.ndim == 2 and int(angles.shape[1]) == 64:
-        if int(angles.stride(1)) != 1 or int(angles.stride(0)) % 4 != 0:
+        if require_contiguous:
+            if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+                64,
+                1,
+            ):
+                raise ValueError(
+                    "retained H24 angles must be contiguous with "
+                    f"shape ({int(rows)}, 64) and stride (64, 1), got "
+                    f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+                )
+        elif int(angles.stride(1)) != 1 or int(angles.stride(0)) % 4 != 0:
             raise ValueError(
                 f"H24 fused Q-RoPE requires 16B-aligned row stride and unit col stride, got {tuple(angles.stride())}"
             )
         angles_2d, split_angles = angles, True
     elif angles.ndim == 3 and tuple(angles.shape[1:]) == (2, 32):
-        if not angles.is_contiguous():
-            raise ValueError("H24 fused Q-RoPE [rows, 2, 32] angles must be contiguous")
+        if not angles.is_contiguous() or (
+            require_contiguous and tuple(int(s) for s in angles.stride()) != (64, 32, 1)
+        ):
+            raise ValueError(
+                "retained H24 [rows, 2, 32] angles must be contiguous with "
+                f"stride (64, 32, 1), got shape {tuple(angles.shape)} and "
+                f"stride {tuple(angles.stride())}"
+                if require_contiguous
+                else "H24 fused Q-RoPE [rows, 2, 32] angles must be contiguous"
+            )
         angles_2d, split_angles = angles.reshape(int(rows), 64), True
     elif angles.ndim == 3 and tuple(angles.shape[1:]) == (32, 2):
-        if not angles.is_contiguous():
+        if not angles.is_contiguous() or (
+            require_contiguous and tuple(int(s) for s in angles.stride()) != (64, 2, 1)
+        ):
             raise ValueError(
                 "H24 fused Q-RoPE interleaved [rows, 32, 2] angles must be contiguous"
             )
@@ -3024,6 +3101,7 @@ class H24DecodeKernel:
         has_sink=False,
         output_stride=(0, 0, 1),
         use_pdl=False,
+        kv_ready_before_pdl=False,
         split_bounds=None,
         swa_history_tokens=128,
         cand_window=CAND_WINDOW,
@@ -3078,6 +3156,7 @@ class H24DecodeKernel:
             )
         self.has_sink = bool(has_sink)
         self.use_pdl = bool(use_pdl)
+        self.kv_ready_before_pdl = bool(kv_ready_before_pdl)
         if self.final_epilogue:
             self.output_stride_row, self.output_stride_head, self.output_stride_dim = (
                 int(v) for v in output_stride
@@ -5690,7 +5769,16 @@ class H24DecodeKernel:
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
-        if cutlass.const_expr(self.use_pdl):
+        # When the caller explicitly guarantees all pure-SWA split-SWA IO inputs
+        # (history, compact KV staging, window_indices, window_lengths, history_rows)
+        # are already written and fenced before the preceding producer fires PDL
+        # launch_dependents() (``kv_ready_before_pdl=True``), defer
+        # griddepcontrol_wait() to the math warps (and the empty-split path) so the IO
+        # warp immediately issues cp.async.bulk SWA KV loads into SMEM during Q's tail.
+        defer_pdl_to_math = cutlass.const_expr(
+            self.use_pdl and self.kv_ready_before_pdl and split_swa and not has_extra
+        )
+        if cutlass.const_expr(self.use_pdl and not defer_pdl_to_math):
             cute.arch.griddepcontrol_wait()
 
         # Per-token section lengths (b12x _kernel_body, per_token_len).
@@ -5754,6 +5842,8 @@ class H24DecodeKernel:
                 extra_chunk_count = Int32(0)
         active_chunks = main_chunk_count + extra_chunk_count
         if active_chunks == Int32(0):
+            if cutlass.const_expr(defer_pdl_to_math):
+                cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(final_epilogue):
                 if tid < Int32(MATH_THREADS):
                     if cutlass.const_expr(
@@ -6034,6 +6124,8 @@ class H24DecodeKernel:
                                 ex_stage = Int32(0)
                                 ex_rp = ex_rp ^ Int32(1)
             else:
+                if cutlass.const_expr(defer_pdl_to_math):
+                    cute.arch.griddepcontrol_wait()
                 if cutlass.const_expr(fuse_rope):
                     angles_row = cute.make_tensor(
                         angles.iterator
@@ -6693,6 +6785,7 @@ def launch_h24_decode(
     output: torch.Tensor | None = None,
     attn_sink: torch.Tensor | None = None,
     use_pdl: bool | None = None,
+    kv_ready_before_pdl: bool = False,
     balanced_splits: bool | None = None,
     split_swa: tuple[torch.Tensor, torch.Tensor] | None = None,
     swa_history_tokens: int = SPLIT_SWA_HISTORY_TOKENS,
@@ -6754,8 +6847,35 @@ def launch_h24_decode(
         if split_arrive is None:
             split_arrive = shared_split_arrive(q_all.device, min_rows=rows, like=q_all)
         arrive_t = _normalize_split_arrive(split_arrive, rows)
-    angles_2d, split_angles = _normalize_angles(angles, rows)
+    from b12x._lib.compile_plan import compile_only_launches_enabled
+
+    retained_angles = _prepared is not None or compile_only_launches_enabled()
+    angles_2d, split_angles = _normalize_angles(
+        angles, rows, require_contiguous=retained_angles
+    )
     fuse_rope = angles_2d is not None
+    prepared_program = None
+    if _prepared is not None:
+        if isinstance(_prepared, H24DecodeLaunch):
+            prepared_meta = (_prepared.fuse_rope, _prepared.split_angles)
+            prepared_program = _prepared.program
+        else:
+            prepared_meta = _lookup_h24_decode_meta(_prepared)
+            if prepared_meta is None:
+                raise ValueError(
+                    "H24 decode retained replay requires H24DecodeLaunch or a "
+                    "launcher with recorded angle specialization metadata"
+                )
+            prepared_program = _prepared
+        prepared_fuse_rope, prepared_split_angles = prepared_meta
+        if prepared_fuse_rope != fuse_rope:
+            raise ValueError(
+                "H24 decode replay q_angles presence differs from prepared plan"
+            )
+        if fuse_rope and prepared_split_angles != split_angles:
+            raise ValueError(
+                "H24 decode replay q_angles layout differs from prepared plan"
+            )
     split_swa_args = (
         None
         if split_swa is None
@@ -6791,7 +6911,7 @@ def launch_h24_decode(
         fused_merge=fused_merge,
     )
     if _prepared is not None:
-        return run_compiled(_prepared, args)
+        return run_compiled(prepared_program, args)
 
     traits = make_unified_traits(
         ModelType.DSV41, ComputeMode.BF16, ScaleFormat.NVFP4_E4M3, fp8_rope=False
@@ -6850,6 +6970,7 @@ def launch_h24_decode(
         if (final_epilogue or fused_merge)
         else (0, 0, 1),
         use_pdl=use_pdl,
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         split_bounds=split_bounds,
         swa_history_tokens=int(swa_history_tokens),
         cand_window=cw_i,
@@ -6857,6 +6978,7 @@ def launch_h24_decode(
     spec_fields = [
         key_field("has_extra", int(has_extra)),
         key_field("use_pdl", int(use_pdl)),
+        key_field("kv_ready_before_pdl", int(bool(kv_ready_before_pdl))),
         key_field("balanced_splits", int(split_bounds is not None)),
         key_field(
             "split_bounds",
@@ -7063,7 +7185,19 @@ def launch_h24_decode(
         entry = kernel.call_pertok_rope_split if fuse_rope else kernel.call_pertok_split
     else:
         entry = kernel.call_pertok_rope if fuse_rope else kernel.call_pertok
-    return launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
+    compiled = launch(entry, compile_spec=spec, compile_args=args, runtime_args=args)
+    if compile_only_launches_enabled():
+        _record_h24_decode_meta(
+            compiled,
+            fuse_rope=fuse_rope,
+            split_angles=split_angles,
+        )
+        return H24DecodeLaunch(
+            program=compiled,
+            fuse_rope=fuse_rope,
+            split_angles=split_angles,
+        )
+    return compiled
 
 
 def run_h24_decode(
@@ -7094,6 +7228,7 @@ def run_h24_decode(
     balanced_splits: bool | None = None,
     fused_merge: bool | None = None,
     use_pdl: bool | None = None,
+    kv_ready_before_pdl: bool = False,
 ):
     """High-level typed eager entrypoint for native SM120 24-head DSV4.1 BF16 MLA decode."""
     import math
@@ -7254,6 +7389,7 @@ def run_h24_decode(
         output=output if (use_final or use_fused) else None,
         attn_sink=attn_sink if (use_final or use_fused) else None,
         use_pdl=use_pdl,
+        kv_ready_before_pdl=bool(kv_ready_before_pdl),
         balanced_splits=balanced_splits,
         split_swa=split_swa,
         swa_history_tokens=swa_history_tokens,

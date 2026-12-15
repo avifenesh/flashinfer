@@ -10,6 +10,7 @@ import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, IQ2_CODECS, block_codec
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -18,6 +19,7 @@ import triton
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x._lib.utils.device import current_cuda_stream, cuda_stream_to_int
@@ -58,7 +60,7 @@ def _decode_query(payload):
 
 def _lower_dense_with_hint(query, config, device, expected_m):
     from b12x.gemm._preparation import _configured_lowering
-    from b12x.gemm._tuning import TUNING as DENSE_TUNING
+    from b12x.gemm._tuning import TUNING as DENSE_TUNING, _is_sm121_device
 
     inner = quantized_query(query, expected_m=expected_m)
     dense_config = (
@@ -73,6 +75,22 @@ def _lower_dense_with_hint(query, config, device, expected_m):
             lowering,
             prefill_atom_241=atom_241,
             prefill_streamk=use_sk,
+        )
+    elif (
+        config.mode == "quantized"
+        and config.dense_config is None
+        and config.prefill_variant is None
+        and query.recipe == "mxfp8"
+        and _is_sm121_device(device.identity)
+        and lowering.mma_tiler_mn == (128, 256)
+        and lowering.tile_k == 64
+        and not lowering.swap_ab
+        and lowering.policy.split_k_slices == 1
+    ):
+        lowering = replace(
+            lowering,
+            prefill_atom_241=True,
+            prefill_streamk=False,
         )
     return lowering
 
@@ -137,6 +155,7 @@ def _packed_pdl_key(
     return (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MXFP8_TC_GEMV_PDL"),
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_NVFP4_TC_GEMV_PDL"),
+        prefill_128x256_pdl_enabled(ordinal),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
     )
 
@@ -152,7 +171,7 @@ def compile_packed(
     capability,
 ):
     import cutlass
-    from . import _quantize, _reduce
+    from . import _quantize_cute, _reduce
 
     query = _decode_query(query_payload)
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
@@ -183,7 +202,7 @@ def compile_packed(
             )
         if config.mode == "a16":
             if config.a16_backend == "tc_gemv":
-                if query.recipe == "nvfp4":
+                if query.recipe in ("nvfp4", "mxfp4"):
                     from ._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
 
                     return {
@@ -197,6 +216,7 @@ def compile_packed(
                             config.mma_warps or 4,
                             config.tile_n or 16,
                             alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                            recipe=query.recipe,
                         ),
                         **activation_program,
                     }
@@ -325,37 +345,42 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
-            programs["quantize"] = _quantize._quantize.warmup(
-                torch.bfloat16,
-                torch.uint8 if fp4 else torch.float8_e4m3fn,
-                torch.uint8,
-                torch.float32,
-                torch.float32,
-                torch.float32,
-                query.num_tokens,
-                INPUT_K=query.in_features,
-                K=query.padded_in_features,
-                FP4=fp4,
-                RECIPROCAL=query.global_scale_kind == "reciprocal",
-                GROUP=group,
-                CHUNKS=16,
-                SWIGLU=config.fuse_swiglu,
-                PAD_SCALE_ROWS=_pad_activation_scale_rows(
-                    query,
-                    _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
-                        dense_payload
-                    ),
-                ),
-                SWIGLU_LIMIT=query.swiglu_limit,
-                ROUND_SILU=query.round_silu,
-                grid=(
-                    query.num_tokens,
-                    triton.cdiv(query.padded_in_features // group, 16),
-                    1,
-                ),
-                num_warps=4,
-                num_stages=1,
-                enable_fp_fusion=False,
+            dense_lowering = (
+                _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
+                    dense_payload
+                )
+            )
+            short_lowering = (
+                None
+                if short_dense_payload is None
+                else _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
+                    short_dense_payload
+                )
+            )
+            release_dependents = bool(dense_lowering.programmatic_serialization) or (
+                short_lowering is not None
+                and bool(short_lowering.programmatic_serialization)
+            )
+            # Pad scale rows if any compiled lowering requires it. For mxfp8
+            # (including dense RoPE epilogue callers), _pad_activation_scale_rows
+            # is unconditionally True.
+            pad_scale_rows = _pad_activation_scale_rows(query, dense_lowering) or (
+                short_lowering is not None
+                and _pad_activation_scale_rows(query, short_lowering)
+            )
+            programs["quantize"] = _quantize_cute.compile_blockscaled_quantize(
+                query.in_features,
+                query.padded_in_features,
+                fp4,
+                query.global_scale_kind == "reciprocal",
+                group,
+                config.fuse_swiglu,
+                pad_scale_rows,
+                query.source_aligned,
+                release_dependents,
+                ordinal,
+                swiglu_limit=query.swiglu_limit,
+                round_silu=query.round_silu,
             )
         return programs
 
@@ -448,7 +473,7 @@ def _streamk_workspace_bytes(query, config, device) -> int:
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
         if config.a16_backend == "tc_gemv":
-            if query.recipe == "nvfp4":
+            if query.recipe in ("nvfp4", "mxfp4"):
                 from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
                 return nvfp4_tc_gemv_workspace_bytes(
@@ -774,19 +799,19 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
-                if nvfp4:
+                uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
+                if fp4:
                     self.programs["gemm"](
                         src_2d,
                         values,
                         scale_bytes,
-                        global_scale,
+                        global_scale if nvfp4 else None,
                         out.view(m, q.out_features),
-                        workspace if config.split_k > 1 else None,
-                        self.tc_flags,
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
                 else:
-                    uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                     self.programs["gemm"](
                         src_2d,
                         values,
@@ -846,20 +871,7 @@ class _PackedExecutionState:
             packed_scales = workspace[sf_start : sf_start + scale_size]
             alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
             partials = workspace[partial_start:needed].view(torch.float32)
-            constants = (
-                q.in_features,
-                q.padded_in_features,
-                fp4,
-                q.global_scale_kind == "reciprocal",
-                group,
-                16,
-                config.fuse_swiglu,
-                _pad_activation_scale_rows(q, core.lowering),
-                q.swiglu_limit,
-                q.round_silu,
-            )
-            grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
-            self.programs["quantize"][grid](
+            self.programs["quantize"](
                 source,
                 packed_values,
                 packed_scales,
@@ -867,7 +879,6 @@ class _PackedExecutionState:
                 global_scale if nvfp4 else alpha,
                 alpha,
                 m,
-                *constants,
             )
             from b12x._lib.intrinsics.reference import (
                 as_grouped_scale_view,
@@ -924,14 +935,25 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             ),
         )
 
-    def _uses_mxfp8_dsmem(config, ordinal):
+    def _uses_tc_gemv_dsmem(config, ordinal):
         if (
             config.mode != "a16"
             or config.a16_backend != "tc_gemv"
-            or query.recipe == "nvfp4"
             or config.split_k <= 1
         ):
             return False
+        if query.recipe in ("nvfp4", "mxfp4"):
+            from ._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
+
+            return _nvfp4_tc_gemv_auto_dsmem(
+                ordinal,
+                query.out_features,
+                config.split_k,
+                config.tile_n or 16,
+                max_rows=query.num_tokens,
+                warps=config.mma_warps or 4,
+                padded_k=query.padded_in_features,
+            )
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(
@@ -945,15 +967,18 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             padded_k=query.padded_in_features,
         )
 
+    planned_needed: dict[tuple[object, int], int] = {}
+
     def memory(config, device):
         from b12x.preparation import current_plan, current_prepared_state
 
-        uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
+        uses_dsmem = _uses_tc_gemv_dsmem(config, device.ordinal)
         needed = (
             _activation_bytes(query, config)
             if uses_dsmem
             else _workspace_bytes(query, config, device.identity)
         )
+        planned_needed[(config, device.ordinal)] = needed
         scratch = (
             (
                 scratch_buffer_spec(
@@ -1060,7 +1085,6 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         gemm_uses_dsmem = bool(
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and query.recipe != "nvfp4"
             and config.split_k > 1
             and getattr(programs.get("gemm"), "use_dsmem", False)
         )
@@ -1069,6 +1093,42 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             if gemm_uses_dsmem
             else _workspace_bytes(query, config, device.identity)
         )
+        is_tc_gemv_split = (
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and config.split_k > 1
+        )
+        if query.workspace_form == "provided":
+            if query.workspace_nbytes is not None:
+                if query.workspace_nbytes < needed:
+                    if is_tc_gemv_split and not gemm_uses_dsmem:
+                        raise RuntimeError(
+                            f"{query.recipe.upper()} TC-GEMV DSMEM cluster launch failed live occupancy "
+                            f"validation and requires {needed} workspace bytes, but caller supplied "
+                            f"{query.workspace_nbytes}; retry with B12X_TC_GEMV_DSMEM_SPLIT=0"
+                        )
+                    raise RuntimeError(
+                        f"{query.recipe.upper()} blockscaled plan requires {needed} workspace bytes, "
+                        f"but caller supplied {query.workspace_nbytes}"
+                    )
+            else:
+                budget = planned_needed.get((config, device.ordinal))
+                if (budget is not None and needed > budget) or (
+                    budget is None
+                    and is_tc_gemv_split
+                    and _uses_tc_gemv_dsmem(config, device.ordinal)
+                    and not gemm_uses_dsmem
+                ):
+                    if is_tc_gemv_split and not gemm_uses_dsmem:
+                        raise RuntimeError(
+                            f"{query.recipe.upper()} TC-GEMV DSMEM cluster launch failed live occupancy "
+                            "validation after planning insufficient split-K scratch; retry with "
+                            "B12X_TC_GEMV_DSMEM_SPLIT=0"
+                        )
+                    raise RuntimeError(
+                        f"{query.recipe.upper()} blockscaled plan requires {needed} workspace bytes "
+                        f"after planning {budget}"
+                    )
         workspace = bases = None
         if query.workspace_form == "owned":
             from b12x.preparation import current_prepared_state
@@ -1267,7 +1327,19 @@ def _fixed_lowering(query, device):
     )
 
 
-@program_cache(scope="preparation")
+def _fixed_pdl_key(query_payload, lowering_payload, ordinal, sm_count):
+    del query_payload, sm_count
+    tiler = (
+        lowering_payload.get("mma_tiler_mn")
+        if isinstance(lowering_payload, Mapping)
+        else None
+    )
+    if tiler is not None and tuple(tiler) != (128, 256):
+        return ()
+    return (prefill_128x256_pdl_enabled(ordinal),)
+
+
+@program_cache(scope="preparation", context_key=_fixed_pdl_key)
 def compile_fixed(query_payload, lowering_payload, ordinal, sm_count):
     from ._tuning import FixedBlockscaledQuery
 

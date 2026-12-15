@@ -329,6 +329,9 @@ class SmallNGemvKernel:
                         output[row * output_stride + Int64(column)] = total.to(
                             output.element_type
                         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def scalar_dot(
@@ -503,6 +506,12 @@ class Bf16GemmKernel:
         self.has_alpha = bool(has_alpha)
         self.use_pdl = bool(use_pdl)
         self.tile_m, self.tile_n, self.tile_k = 32, 64, 64
+        n_tiles = (self.n + self.tile_n - 1) // self.tile_n
+        if n_tiles > 65535:
+            raise ValueError(
+                f"BF16 MMA GEMM n_tiles={n_tiles} (n={self.n}, tile_n={self.tile_n}) "
+                "exceeds CUDA grid.y limit 65535"
+            )
 
     @cute.jit
     def __call__(
@@ -735,6 +744,9 @@ class Bf16GemmKernel:
                 output[Int64(row) * output_stride + Int64(column)] = value.to(
                     output.element_type
                 )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 def _pointer(tensor: torch.Tensor):
@@ -887,7 +899,7 @@ def _compile_projection_cached(
             Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 8, key
+                "gemm.bf16_projection.selected", 9, key
             ),
         )
 

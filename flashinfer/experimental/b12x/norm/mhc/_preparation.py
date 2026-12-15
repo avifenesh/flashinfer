@@ -19,7 +19,17 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 from b12x.preparation._efficiency import capture_autotune_effort
-from ._tuning import MhcConfig, MhcQuery, TUNING
+from ._tuning import (
+    MhcConfig,
+    MhcQuery,
+    TUNING,
+    _DECODE_SPLIT_THREADS,
+    _has_sm121_default_decode_splits,
+    _native_decode_pinned,
+    _parse_decode_splits,
+    _parse_decode_tile_n,
+    _resolve_decode_finalize_geometry,
+)
 
 _CONTROL_NAMES = (
     "B12X_AUTOTUNE_EFFORT",
@@ -78,7 +88,13 @@ class _NativeLaunch:
 
 def _lower_native(query, config, device):
     controls = query.controls
+    parsed_tile_n = _parse_decode_tile_n(controls)
     tokens, hidden = query.max_tokens, query.hidden_size
+    parsed_splits = (
+        _parse_decode_splits(controls, hidden)
+        if query.operation == "post_pre"
+        else None
+    )
     capability = None if device.identity is None else device.identity.compute_capability
     route = query.operation
     if config.backend == "tf32_fused":
@@ -97,6 +113,8 @@ def _lower_native(query, config, device):
         bf16_threshold = int(controls.get("B12X_MHC_PREFILL_BF16_MIN_TOKENS", "384"))
         if config.backend == "tf32_tma":
             route = "tf32"
+        elif _native_decode_pinned(query, device.identity):
+            route = "decode"
         elif (
             query.has_norm_weight
             and query.has_fn_bf16
@@ -126,29 +144,33 @@ def _lower_native(query, config, device):
     partials = 4
     bf16x2 = False
     if route == "decode":
-        raw = controls.get("B12X_MHC_DECODE_SPLITS")
-        if raw is not None and raw != "":
-            source_splits = int(raw)
+        if parsed_splits is not None:
+            source_splits = parsed_splits
             tile_n = (
-                int(controls.get("B12X_MHC_DECODE_TILE_N", "3")) if source_splits else 0
+                parsed_tile_n
+                if source_splits and parsed_tile_n is not None
+                else (3 if source_splits else 0)
             )
-        elif capability == (12, 1) and hidden == 4096 and tokens >= 8:
-            source_splits, tile_n = (8, 6) if tokens >= 10 else (4, 6)
-        if source_splits and (
-            source_splits <= 0 or source_splits > 32 or hidden % source_splits
-        ):
-            raise ValueError(
-                "decode source splits must divide hidden size and be in [1, 32]"
-            )
+        elif _has_sm121_default_decode_splits(query, device.identity):
+            source_splits = 8 if tokens >= 10 else 4
+            tile_n = parsed_tile_n if parsed_tile_n is not None else 6
         if source_splits and (tile_n <= 0 or 24 % tile_n):
             raise ValueError("decode tile_n must divide 24")
         raw = controls.get("B12X_MHC_DECODE_BF16X2")
+        bf16x2_aligned = (
+            source_splits > 0
+            and (hidden // source_splits) % (2 * _DECODE_SPLIT_THREADS) == 0
+        )
         bf16x2 = (
             raw != "0"
-            if raw is not None
-            else tokens == 16 and hidden == 4096 and source_splits > 0
+            if raw not in (None, "")
+            else tokens == 16 and hidden == 4096 and bf16x2_aligned
         )
         bf16x2 = bf16x2 and query.bf16x2_eligible
+        if bf16x2 and source_splits > 0 and not bf16x2_aligned:
+            raise ValueError(
+                "decode bf16x2 requires hidden_size/source_splits divisible by 512"
+            )
     threads, groups = 0, 1
     if route in ("pre", "decode", "post_pre"):
         raw = controls.get("B12X_MHC_PARTIALS_PER_CTA")
@@ -161,35 +183,14 @@ def _lower_native(query, config, device):
         from ._kernels import _validate_post_pre_partials_per_cta
 
         partials = _validate_post_pre_partials_per_cta(partials)
-    if route in ("pre", "decode"):
-        raw = controls.get("B12X_MHC_DECODE_FINALIZE_THREADS")
-        if raw is not None and raw != "":
-            threads = int(raw)
-        elif capability == (12, 1) and hidden == 4096:
-            threads = (
-                128
-                if tokens >= 16
-                else 512
-                if tokens >= 13
-                else 128
-                if tokens >= 10
-                else 512
-                if tokens >= 8
-                else 0
-            )
-        if threads and (
-            threads <= 0 or threads > 1024 or threads % 32 or hidden % (2 * threads)
-        ):
-            raise ValueError("finalizer threads must evenly vectorize hidden size")
-        if threads:
-            raw = controls.get("B12X_MHC_DECODE_FINALIZE_CTAS")
-            groups = (
-                int(raw)
-                if raw is not None
-                else 8
-                if threads == 128 and tokens >= 10
-                else 1
-            )
+    if route in ("pre", "decode") and not query.lagged_mix:
+        threads, groups = _resolve_decode_finalize_geometry(
+            controls,
+            hidden_size=hidden,
+            max_tokens=tokens,
+            has_norm_weight=query.has_norm_weight,
+            capability=capability,
+        )
     return _NativeLaunch(
         route,
         source_splits,
@@ -318,6 +319,42 @@ def _prefill_fuse_proj_enabled(query, native) -> bool:
     return False
 
 
+def _declare_fallback_mxfp8_quant(programs, query, ordinal):
+    """Declare fallback CuTe MXFP8 row quantizers for lagged candidates without finalize_mxfp8."""
+    if (
+        query.lagged_mix
+        and int(query.hidden_size) % 128 == 0
+        and query.operation in ("pre", "post_pre")
+    ):
+        from b12x._lib.quant.mxfp8_rows import (
+            _get_compiled_mxfp8_rows_quant,
+            mxfp8_rows_quant_launch_options,
+        )
+
+        subgroup_width, threads = mxfp8_rows_quant_launch_options(
+            int(query.max_tokens), "linear"
+        )
+        for ma in (0.0, 1e-4):
+            prog_key = f"fallback_mxfp8_quant_m{int(ma > 0.0)}"
+            programs[prog_key] = _get_compiled_mxfp8_rows_quant(
+                int(query.hidden_size),
+                torch.bfloat16,
+                subgroup_width,
+                threads,
+                "linear",
+                ma,
+                write_scale_rows=False,
+                device_ordinal=ordinal,
+            )
+
+
+def _attach_prefixed_launchers(launchers, programs, prefixes):
+    for key, prog in programs.items():
+        if key.startswith(prefixes):
+            launchers[key] = prog
+    return launchers
+
+
 @program_cache(scope="preparation")
 def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
     """Compile exactly the chosen branch using shape-faithful CUDA FakeTensors."""
@@ -359,6 +396,11 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
 
             mix = operands["mix"] if query.lagged_mix else None
             y = operands["y"] if query.lagged_mix else x
+            res_cs_store = (
+                None
+                if config.fused_res_cs_store < 0
+                else bool(config.fused_res_cs_store)
+            )
             programs["partial"] = _fused_tf32.partial(
                 x=x,
                 residual=residual,
@@ -374,6 +416,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 k_splits=config.projection_k_splits,
                 fuse_norm=query.has_norm_weight,
                 lagged=query.lagged_mix,
+                res_cs_store=res_cs_store,
                 use_pdl=native.fused_pdl,
             )
             programs["finalize"] = _fused_tf32.finalize(
@@ -433,6 +476,8 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                             min_amax=ma,
                             use_pdl=native.fused_pdl,
                         )
+            else:
+                _declare_fallback_mxfp8_quant(programs, query, ordinal)
             return programs
 
         def post_pre_programs(pre_mix=None, y=None):
@@ -595,6 +640,7 @@ def _compile_mhc(query_payload, config_payload, native_payload, ordinal):
                 pre_out=mix,
                 **_lagged_finalize_options(query, config, native),
             )
+            _declare_fallback_mxfp8_quant(programs, query, ordinal)
             return programs
         if query.operation == "pre":
             programs["partial"] = kernels._run_mhc_pre_partial_launch(
@@ -791,6 +837,9 @@ def _launchers(query, config, native, programs):
     if native.route == "tf32_fused":
         from . import _fused_tf32
 
+        res_cs_store = (
+            None if config.fused_res_cs_store < 0 else bool(config.fused_res_cs_store)
+        )
         launchers = {
             "partial": attach_programs(
                 partial(
@@ -800,6 +849,7 @@ def _launchers(query, config, native, programs):
                     k_splits=config.projection_k_splits,
                     fuse_norm=query.has_norm_weight,
                     lagged=query.lagged_mix,
+                    res_cs_store=res_cs_store,
                     use_pdl=native.fused_pdl,
                     _prepared=programs["partial"],
                 ),
@@ -817,10 +867,9 @@ def _launchers(query, config, native, programs):
                 programs,
             ),
         }
-        for key, prog in programs.items():
-            if key.startswith("finalize_mxfp8_"):
-                launchers[key] = prog
-        return launchers
+        return _attach_prefixed_launchers(
+            launchers, programs, ("finalize_mxfp8_", "fallback_mxfp8_quant_")
+        )
     if query.operation == "post":
         return {
             "post": attach_programs(
@@ -909,10 +958,14 @@ def _launchers(query, config, native, programs):
             _prepared=programs["finalize"],
             **_lagged_finalize_options(query, config, native),
         )
-        return {
-            "partial": attach_programs(primary, programs),
-            "finalize": attach_programs(finalize, programs),
-        }
+        return _attach_prefixed_launchers(
+            {
+                "partial": attach_programs(primary, programs),
+                "finalize": attach_programs(finalize, programs),
+            },
+            programs,
+            ("fallback_mxfp8_quant_",),
+        )
     finalize = partial(
         kernels._run_mhc_finalize_gram_launch,
         _prepared=programs["finalize"],

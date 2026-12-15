@@ -27,7 +27,10 @@ from .compressed_reference import (
 _LN2 = math.log(2.0)
 
 
-from .prefill import _DSV4_MG_TOPK_EXACT as _DSV4_SINGLE_PASS_EXACT_TOPK
+from .prefill import (
+    _DSV4_MG_TOPK_EXACT as _DSV4_SINGLE_PASS_EXACT_TOPK,
+    dsv4_single_pass_q_angles_supported as _dsv4_single_pass_q_angles_supported,
+)
 
 
 def _supports_sm121_single_pass_decode(
@@ -41,6 +44,7 @@ def _supports_sm121_single_pass_decode(
     compute_capability: tuple[int, int] | None = None,
     cache_format: str | None = None,
     indexed_cache_present: bool | None = None,
+    q_angles_present: bool = False,
 ) -> bool:
     """Return whether an SM121 decode query can legally run single-pass MG prefill."""
 
@@ -68,6 +72,14 @@ def _supports_sm121_single_pass_decode(
     # non-V4.1 SWA widths (including GLM-only 2051/2112) on split decode.
     if cache_format != "deepseek_v41" and swa_w not in _DSV4_SINGLE_PASS_EXACT_TOPK:
         return False
+    if (
+        q_angles_present
+        and cache_format != "deepseek_v41"
+        and not _dsv4_single_pass_q_angles_supported(
+            swa_width=swa_w, has_indexed=has_indexed
+        )
+    ):
+        return False
     return True
 
 
@@ -81,6 +93,8 @@ def _should_use_sm121_single_pass_decode(
     indexed_page_size: int | None,
     compute_capability: tuple[int, int] | None = None,
     cache_format: str | None = None,
+    indexed_cache_present: bool | None = None,
+    q_angles_present: bool = False,
 ) -> bool:
     """Select single-pass MG prefill for SM121 (GB10) decode when it avoids split-K overhead.
 
@@ -103,6 +117,8 @@ def _should_use_sm121_single_pass_decode(
         indexed_page_size=indexed_page_size,
         compute_capability=compute_capability,
         cache_format=cache_format,
+        indexed_cache_present=indexed_cache_present,
+        q_angles_present=q_angles_present,
     ):
         return False
     rows_i = int(rows)
@@ -158,12 +174,16 @@ def compressed_sparse_mla_decode_forward(
     split_arrive: torch.Tensor | None = None,
     h24_mid_out: torch.Tensor | None = None,
     h24_mid_lse: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Run compressed sparse MLA decode directly from compressed KV pages.
 
     ``out``, when given, is the final O destination: the kernel/merge writes it
     directly (no workspace-to-caller copy). Must be a contiguous BF16
     [rows, heads, 512] tensor on q's device; anything else raises.
+
+    ``sm_count`` is only consulted on the prefill route; decode bakes its SM
+    budget into ``prepared`` during ``prepare_unified_decode_launch``.
     """
 
     if lse_scale not in ("base2", "natural"):
@@ -453,6 +473,7 @@ def compressed_sparse_mla_decode_forward(
             h24_mid_out=h24_mid_out,
             h24_mid_lse=h24_mid_lse,
             h24_split_arrive=split_arrive,
+            sm_count=sm_count,
         )
 
     if mxfp8_wo_out is not None:
@@ -554,6 +575,7 @@ def _run_sm120_compressed_prefill(
     h24_mid_out: torch.Tensor | None = None,
     h24_mid_lse: torch.Tensor | None = None,
     h24_split_arrive: torch.Tensor | None = None,
+    sm_count: int | None = None,
 ) -> torch.Tensor | object | tuple[torch.Tensor | object, ...]:
     """Route a DSV4 prefill-like (extend/verify/draft_extend) compressed call to the
     active SM120 single-pass prefill.
@@ -586,6 +608,12 @@ def _run_sm120_compressed_prefill(
     )
 
     swa_indices_2d = _normalize_index_matrix(swa_indices, name="swa_indices")
+    if int(swa_indices_2d.shape[1]) != int(workspace.max_swa_width):
+        raise ValueError(
+            "compressed MLA single-pass swa_indices width "
+            f"{int(swa_indices_2d.shape[1])} must match prepared "
+            f"swa_width {int(workspace.max_swa_width)}"
+        )
     fuse_mxfp8_wo = mxfp8_wo_out is not None
     fuse_mxfp8_out = out_mxfp8_values is not None or out_mxfp8_scale_mma is not None
     if fuse_mxfp8_wo:
@@ -613,11 +641,18 @@ def _run_sm120_compressed_prefill(
 
     extra_kwargs: dict = {}
     if indexed_k_cache is not None:
+        indexed_indices_2d = _normalize_index_matrix(
+            indexed_indices, name="indexed_indices"
+        )
+        if int(indexed_indices_2d.shape[1]) != int(workspace.max_indexed_width):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices width "
+                f"{int(indexed_indices_2d.shape[1])} must match prepared "
+                f"indexed_width {int(workspace.max_indexed_width)}"
+            )
         extra_kwargs = dict(
             extra_kv_cache=indexed_k_cache,
-            extra_indices=_normalize_index_matrix(
-                indexed_indices, name="indexed_indices"
-            ),
+            extra_indices=indexed_indices_2d,
             extra_topk_length=indexed_topk_lengths,
             extra_page_block_size=int(indexed_page_size),
         )
@@ -633,6 +668,11 @@ def _run_sm120_compressed_prefill(
     if h24_mid_lse is None and getattr(workspace, "h24_mid_lse", None) is not None:
         h24_mid_lse = workspace.h24_mid_lse[: int(q3.shape[0])]
 
+    planned_q_rows = getattr(workspace, "max_total_q", None)
+    if prepared is not None and planned_q_rows is None:
+        raise ValueError(
+            "prepared compressed sparse MLA prefill requires workspace.max_total_q"
+        )
     result = run_unified_prefill(
         q=q3,
         kv_cache=swa_k_cache,
@@ -657,6 +697,8 @@ def _run_sm120_compressed_prefill(
         positions=positions,
         cos_sin_cache=cos_sin_cache,
         mxfp8_heads_per_group=mxfp8_heads_per_group,
+        planned_q_rows=planned_q_rows,
+        sm_count=sm_count,
         **extra_kwargs,
     )
     if isinstance(result, tuple) and result and not isinstance(result[0], torch.Tensor):

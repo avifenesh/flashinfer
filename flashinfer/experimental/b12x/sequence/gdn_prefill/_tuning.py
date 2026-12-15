@@ -15,7 +15,11 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
-from .._shared.delta_prefill.config import PrefillConfig, validate_metadata_query
+from .._shared.delta_prefill.config import (
+    PrefillConfig,
+    sm120_prefill_geometry,
+    validate_metadata_query,
+)
 from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
@@ -141,10 +145,12 @@ def _window_bytes_budget(query: GdnPrefillQuery, device) -> int:
         # stay L2-resident alongside the FP32 recurrent states while the active
         # states fit within _SM121_L2_STATE_BUDGET. Once recurrent state exceeds
         # that headroom, every window boundary spills and reloads state from DRAM,
-        # so the 112 MiB budget amortizes state reloads across fewer windows.
+        # so the 112 MiB budget amortizes state reloads across fewer windows for
+        # BF16-intermediate plans while keeping FP32-intermediate defaults unchanged.
         if _recurrent_state_bytes(query) <= _SM121_L2_STATE_BUDGET:
             return SM121_WINDOW_BYTES_BUDGET
-        return _SM121_LARGE_WINDOW_BYTES_BUDGET
+        if query.intermediate_dtype == "bfloat16":
+            return _SM121_LARGE_WINDOW_BYTES_BUDGET
     return WINDOW_BYTES_BUDGET
 
 
@@ -182,11 +188,20 @@ def _default_stages(query: GdnPrefillQuery, device) -> int:
 
 
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
+    if (
+        device is not None
+        and device.compute_capability == (12, 0)
+        and query.intermediate_dtype == "bfloat16"
+    ):
+        v_split, stages = sm120_prefill_geometry(query, device, is_gdn=True)
+    else:
+        v_split = _default_v_split(query, device)
+        stages = _default_stages(query, device)
     return GdnPrefillConfig(
         backend=BACKEND,
-        v_split=_default_v_split(query, device),
+        v_split=v_split,
         k_split=1,
-        stages=_default_stages(query, device),
+        stages=stages,
         window_tiles=default_window_tiles(
             query.heads,
             query.max_tokens,

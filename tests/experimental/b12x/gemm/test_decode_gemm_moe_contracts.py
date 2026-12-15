@@ -202,7 +202,8 @@ def test_low_sm_mxfp8_large_prefill_bk64_avoids_cliff(expected_m, n, k):
         autotune_effort="off",
     )
     default = DENSE_TUNING.default_config(query, GB10)
-    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 128, 64)
+    assert (default.tile_m, default.tile_n, default.tile_k) == (128, 256, 64)
+    assert default.preserve_raster is True
     assert any(cfg == default for _, cfg in DENSE_TUNING.choices(query, GB10))
     # Short-K (4608, 1536) and narrow-N (264, 4608) stay outside the BK64 rule.
     assert not _use_low_sm_mxfp8_large_prefill_bk64(
@@ -1119,7 +1120,7 @@ def test_w4a8_coalesced_fc1_min_blocks_and_split_lagged_max_tokens():
         ).min_blocks_per_mp
         == 2
     )
-    assert SPLIT_LAGGED_MAX_TOKENS == 256
+    assert SPLIT_LAGGED_MAX_TOKENS == 4096
     assert split_lagged_partials_shape(256, 5120) == (256, 80, 32)
 
 

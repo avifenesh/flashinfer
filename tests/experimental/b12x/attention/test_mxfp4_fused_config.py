@@ -168,13 +168,12 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
             operands=FrozenMapping({"page_table": {"shape": (pt_rows, width // 64)}}),
         )
 
-    # Wave 32 _single_wave_prefill_q_tile unlocks q_tile=11 strictly for 1-wave
-    # rows <= 11 * sms (H <= 32), while keeping rows > 11 * sms capped at q_tile=9
-    # (and H=64 capped at 8).
+    # Prefill q_tile clamps to >= 8 on SM120, unlocks q_tile=11 for 1-wave
+    # rows <= 11*sms (and deep-context dense prefill), and caps H=64 at 8.
     for rows, expected in [
-        (1024, (7, 1)),
+        (1024, (8, 1)),
         (1536, (10, 1)),
-        (2048, (7, 1)),
+        (2048, (8, 1)),
         (4096, (9, 1)),
     ]:
         q = make_query(rows, heads=32, pt_rows=2)
@@ -192,12 +191,29 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         )
 
     # On 188-SM SM120, M=2048 (<= 11*188) uses 1-wave q_tile=11, ctas=1;
-    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 to avoid ctas=2 merge overhead.
+    # M=3072 (> 11*188) stays on q_tile=9, ctas=1 at mid-context (64K) to avoid
+    # ctas=2 merge overhead, and unlocks (11, 2) at deep context (320K >= 276K).
     for rows, expected in [(2048, (11, 1)), (3072, (9, 1))]:
         q = make_query(rows, heads=32, pt_rows=1)
         cfg = TUNING.default_config(q, dev188)
         assert (
             _multiquery_dense_spec(q, cfg, SimpleNamespace(identity=dev188)) == expected
+        )
+
+    # Deep-context (320K) wave-neutrality on 188-SM SM120:
+    # - R=3072 (> 11*188) unlocks (11, 2) for deep-context throughput.
+    # - R=1408 fits 1 wave at (8, 1) (176 <= 188) and must not spill to 2 waves via (11, 2) (256 > 188).
+    # - R=1024 compresses 2 waves at (8, 2) (256 CTAs) down to 1 wave at (11, 2) (188 <= 188).
+    for rows, expected in [
+        (3072, (11, 2)),
+        (1408, (8, 1)),
+        (1024, (11, 2)),
+    ]:
+        q_deep = make_query(rows, heads=32, width=327680, pt_rows=1)
+        cfg_deep = TUNING.default_config(q_deep, dev188)
+        assert (
+            _multiquery_dense_spec(q_deep, cfg_deep, SimpleNamespace(identity=dev188))
+            == expected
         )
 
     # H=64 caps max_q at 8.
@@ -214,17 +230,17 @@ def test_multiquery_q_tile_requires_shared_pages_32_heads_and_wave_neutrality():
         q_bcast,
         TUNING.default_config(q_bcast, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_per_row = make_query(2048, heads=32, pt_rows=2048)
     assert _multiquery_dense_spec(
         q_per_row,
         TUNING.default_config(q_per_row, dev170),
         SimpleNamespace(identity=dev170),
-    ) == (7, 1)
+    ) == (8, 1)
     q_thin = make_query(1024, heads=32, pt_rows=512)
     assert _multiquery_dense_spec(
         q_thin, TUNING.default_config(q_thin, dev170), SimpleNamespace(identity=dev170)
-    ) == (7, 1)
+    ) == (8, 1)
     q_sm121 = make_query(1024, heads=32, pt_rows=2)
     assert _multiquery_dense_spec(
         q_sm121, TUNING.default_config(q_sm121, dev48), SimpleNamespace(identity=dev48)
@@ -520,7 +536,7 @@ def test_prefill_one_row_page_table_retains_multiquery_for_large_rows():
     )
     from b12x.attention.dsa_indexer._tuning import TUNING
 
-    for sm_count, expected_q_tile in ((170, 7), (188, 11)):
+    for sm_count, expected_q_tile in ((170, 8), (188, 11)):
         device = SimpleNamespace(sm_count=sm_count)
         for pt_desc in (
             {"shape": (1, 512), "strides": (512, 1)},
@@ -691,16 +707,30 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
 
     monkeypatch.delenv("B12X_DSA_HIER_PREFILTER", raising=False)
     monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
     mxfp4_payload = (("cache_format", "mxfp4"),)
     fp8_payload = (("cache_format", "fp8"),)
     assert dsa_prep._compile_indexer_context_key(fp8_payload, (), 0) == ()
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, True)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        True,
+        False,
+    )
 
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        False,
+        False,
+    )
     monkeypatch.setenv("B12X_DSA_HIER_PREFILTER", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (False, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        False,
+        False,
+        False,
+    )
 
     # Verify MXFP4PreparedState rejects stale merge_splits facts rather than sizing
     # a smaller scratch buffer than the compiled kernel expects.
@@ -1071,6 +1101,36 @@ def test_sm121_multiwave_q_tile_autotuner_reachability_and_validation():
     ]
     assert all(cfg.mxfp4.mxfp4_mq_q_tile == 0 for cfg in huge_choices)
 
+    # Explicit mxfp4_mq_q_tile overrides are rejected when hierarchical dispatch
+    # exceeds the 67,108,864-element direct block-max cap and falls back to
+    # HierarchicalFusedMXFP4.
+    q_fallback_hier = make_query(2048, width=524288, hier=True)
+    c_fallback_hier = TUNING.default_config(q_fallback_hier, dev121)
+    assert (
+        _multiquery_hierarchical_spec(
+            q_fallback_hier, c_fallback_hier, SimpleNamespace(identity=dev121)
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.validate_config(
+            q_fallback_hier,
+            replace(
+                c_fallback_hier,
+                mxfp4=replace(c_fallback_hier.mxfp4, mxfp4_mq_q_tile=10),
+            ),
+            dev121,
+        )
+    with pytest.raises(ValueError, match="mxfp4_mq_q_tile override"):
+        TUNING.configure(
+            q_fallback_hier,
+            device=dev121,
+            override=replace(
+                c_fallback_hier,
+                mxfp4=replace(c_fallback_hier.mxfp4, mxfp4_mq_q_tile=10),
+            ),
+        )
+
 
 def test_sm121_fused_coop2_defaults_and_invariance():
     from types import SimpleNamespace
@@ -1162,7 +1222,7 @@ def test_sm121_fused_coop2_defaults_and_invariance():
             active_sm_count=active_sm_count,
         )
 
-    assert TUNING.candidate_contract_version == 18
+    assert TUNING.candidate_contract_version == 19
 
     # Case A: candidate-restricted single-CTA rows (sms < rows <= 2048, width in [1024, 16384]).
     for mc in (1024, 2048, 4096, 8192, 16384):
@@ -1476,3 +1536,143 @@ def test_sm121_fused_coop2_autotuner_reachability_and_validation():
             item[-1] if isinstance(item, tuple) else item
             for item in TUNING.choices(q_120_off, dev120)
         ] == [def_120]
+
+
+def test_sm120_hierarchical_multiquery_q1_to_15_gating_and_contracts():
+    from b12x.attention.dsa_indexer._mxfp4_preparation import (
+        _multiquery_dense_spec,
+        _multiquery_hierarchical_eligible,
+        _multiquery_hierarchical_spec,
+    )
+    from b12x.attention.dsa_indexer._mxfp4_tuning import (
+        is_sm120_device,
+        multiquery_q_tile,
+    )
+    from b12x.attention.dsa_indexer._tuning import (
+        TUNING,
+        DsaIndexerQuery,
+        _partial_bytes_per_cta,
+    )
+    from b12x.attention.dsa_indexer.hierarchical_fused import (
+        _MULTIQUERY_VALID_Q_TILES,
+        MultiQueryHierarchicalMXFP4,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    dev120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    dev121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    dev103 = DeviceIdentity("nvidia", (10, 3), 160, "B300")
+    dev188_unknown = SimpleNamespace(sm_count=188)
+
+    assert is_sm120_device(dev120) is True
+    assert is_sm120_device(SimpleNamespace(identity=dev120)) is True
+    assert is_sm120_device(dev121) is False
+    assert is_sm120_device(dev103) is False
+    assert is_sm120_device(dev188_unknown) is False
+    assert is_sm120_device(None) is False
+
+    assert 1 in _MULTIQUERY_VALID_Q_TILES
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=(12, 0)
+        )
+        == 1
+    )
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=(12, 1)
+        )
+        == 2
+    )
+    assert (
+        multiquery_q_tile(
+            1, 32, hierarchical=True, num_requests=1, compute_capability=None
+        )
+        == 2
+    )
+
+    for heads in (32, 64):
+        for qt in (1, 2, 4, 5, 6):
+            k_on = MultiQueryHierarchicalMXFP4(heads=heads, page_size=128, q_tile=qt)
+            assert k_on.q_tile == qt
+            assert k_on.hier_port_w309 is True
+            assert k_on.cut_f32 is True
+            k_off = MultiQueryHierarchicalMXFP4(
+                heads=heads, page_size=128, q_tile=qt, hier_port_w309=False
+            )
+            assert k_off.hier_port_w309 is False
+            assert k_off.cut_f32 is False
+
+    def make_query(rows: int, pt_desc: dict, *, hier: bool, heads: int = 32):
+        return DsaIndexerQuery(
+            source_layout="paged",
+            mode="decode",
+            dtype="bfloat16",
+            kv_dtype="mxfp4",
+            num_q_heads=heads,
+            num_idx_heads=heads,
+            max_q_rows=rows,
+            max_k_rows=65536,
+            top_k=512,
+            page_size=128,
+            score_mode="relu",
+            shared_page_table=True,
+            max_page_table_width=512,
+            route="auto",
+            output_physical_slots=False,
+            supertile_k=0,
+            prefill_block_k=0,
+            reserve_paged_logits=False,
+            paged_logits_k_rows=0,
+            operands=FrozenMapping({"page_table": pt_desc}),
+            cache_format="mxfp4",
+            max_candidates=0,
+            candidate_topk_blocks=2048 if hier else 0,
+        )
+
+    expected_qt = {1: 1, 2: 2, 4: 4, 8: 8, 15: 4}
+    for rows, want_qt in expected_qt.items():
+        for pt_desc in (
+            {"shape": (1, 512), "strides": (512, 1)},
+            {"shape": (rows, 512), "strides": (0, 1)},
+        ):
+            qh = make_query(rows, pt_desc, hier=True)
+            cfg120 = TUNING.default_config(qh, dev120)
+            choices120 = [
+                c[-1] if isinstance(c, tuple) else c for c in TUNING.choices(qh, dev120)
+            ]
+            assert cfg120 in choices120
+            for choice in choices120:
+                TUNING.validate_config(qh, choice, dev120)
+            assert _multiquery_hierarchical_eligible(qh, dev120) is True
+            spec120 = _multiquery_hierarchical_spec(
+                qh, cfg120, SimpleNamespace(identity=dev120)
+            )
+            assert spec120 is not None
+            assert spec120[0] == want_qt
+            assert spec120[2] == 8192
+            assert _partial_bytes_per_cta(qh, dev120) == rows * (512 * 6 + 4)
+
+            # Dense single-row/broadcast Q < 16 stays on single-query fused path on SM120.
+            qd = make_query(rows, pt_desc, hier=False)
+            assert _multiquery_hierarchical_eligible(qd, dev120) is False
+            assert (
+                _multiquery_dense_spec(
+                    qd,
+                    TUNING.default_config(qd, dev120),
+                    SimpleNamespace(identity=dev120),
+                )
+                is None
+            )
+
+            # Non-SM120 architectures remain strictly unchanged.
+            for non_sm120 in (dev121, dev103, dev188_unknown):
+                assert _multiquery_hierarchical_eligible(qh, non_sm120) is False
+                cfg_other = TUNING.default_config(qh, non_sm120)
+                assert (
+                    _multiquery_hierarchical_spec(
+                        qh, cfg_other, SimpleNamespace(identity=non_sm120)
+                    )
+                    is None
+                )
+                assert _partial_bytes_per_cta(qh, non_sm120) == rows * (2560 * 8 + 8)

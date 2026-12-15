@@ -33,7 +33,13 @@ from ._scratch import (
     B12XCompressedSparseMLAScratchCaps,
     plan_compressed_sparse_mla_scratch,
 )
-from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING, contract_for_query
+from ._tuning import (
+    SparseMlaConfig,
+    SparseMlaQuery,
+    TUNING,
+    _fused_mxfp8_wo_q_angles_supported,
+    contract_for_query,
+)
 
 
 def _alignment(tensor: torch.Tensor) -> int:
@@ -64,6 +70,7 @@ def invocation_from_descriptors(
     cos_sin_dtype: str | None = None,
     cos_sin_stride: int | None = None,
     q_angles_present: bool = False,
+    swa_history_present: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Freeze the complete caller-owned storage ABI without allocating tensors."""
@@ -144,6 +151,8 @@ def invocation_from_descriptors(
         )
     if q_angles_present:
         payload["q_angles_present"] = True
+    if swa_history_present:
+        payload["swa_history_present"] = True
     if mxfp8_inv_rope_heads_per_group:
         payload["mxfp8_inv_rope_heads_per_group"] = int(mxfp8_inv_rope_heads_per_group)
     return FrozenMapping(payload)
@@ -163,6 +172,7 @@ def invocation_from_tensors(
     cos_sin_cache: torch.Tensor | None = None,
     mxfp8_heads_per_group: int | None = None,
     q_angles_present: bool = False,
+    swa_history_present: bool = False,
     mxfp8_inv_rope_heads_per_group: int = 0,
 ) -> FrozenMapping:
     """Capture storage ABI from the actual caller-owned tensor owners."""
@@ -234,6 +244,7 @@ def invocation_from_tensors(
         lse_scale=lse_scale,
         output_mode=output_mode,
         q_angles_present=bool(q_angles_present),
+        swa_history_present=bool(swa_history_present),
         mxfp8_inv_rope_heads_per_group=int(mxfp8_inv_rope_heads_per_group),
         **mxfp8_kwargs,
     )
@@ -272,7 +283,11 @@ def _query(
         "mxfp8_cos_sin_stride",
     }
     expected = base_expected | mxfp8_expected if caps.fused_mxfp8_wo else base_expected
-    optional = {"q_angles_present", "mxfp8_inv_rope_heads_per_group"}
+    optional = {
+        "q_angles_present",
+        "swa_history_present",
+        "mxfp8_inv_rope_heads_per_group",
+    }
     keys = set(invocation)
     if not expected.issubset(keys) or not keys.issubset(expected | optional):
         raise ValueError(
@@ -361,6 +376,7 @@ def _query(
             int(invocation["mxfp8_cos_sin_stride"]) if caps.fused_mxfp8_wo else None
         ),
         q_angles_present=bool(invocation.get("q_angles_present", False)),
+        swa_history_present=bool(invocation.get("swa_history_present", False)),
         mxfp8_inv_rope_heads_per_group=int(
             invocation.get("mxfp8_inv_rope_heads_per_group", 0)
         ),
@@ -479,7 +495,7 @@ def _lower_launch(
 ):
     """Resolve and retain the exact native route selected by this declaration."""
     if config.single_pass:
-        return _lower_prefill_launch(query, config, ordinal)
+        return _lower_prefill_launch(query, config, ordinal, sm_count=sm_count)
 
     from b12x.attention._shared.mla.kernel import (
         compile_unified_decode_launch,
@@ -547,12 +563,27 @@ def _lower_launch(
             if query.cache_format == "deepseek_v41"
             else None,
             q_angles_present=query.q_angles_present,
+            split_swa_present=query.swa_history_present,
         )
+        if query.swa_history_present and not launch.h24_split_swa:
+            raise ValueError(
+                "swa_history_present=True requires an H24 split-SWA eligible decode launch"
+            )
         decode_q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
             if (launch.native_dsv41_h24 and query.q_angles_present)
             else None
         )
+        if launch.h24_split_swa:
+            from b12x.attention._shared.mla.h24_decode import SPLIT_SWA_HISTORY_TOKENS
+
+            decode_swa_history = _fake(
+                (1, SPLIT_SWA_HISTORY_TOKENS * 528), dtype=torch.uint8, device=device
+            )
+            decode_swa_history_rows = _fake((1,), dtype=torch.int64, device=device)
+        else:
+            decode_swa_history = None
+            decode_swa_history_rows = None
         return compile_unified_decode_launch(
             prepared=launch,
             q_all=binding.q,
@@ -572,6 +603,8 @@ def _lower_launch(
             lse_scale=query.lse_scale,
             out=out,
             q_angles=decode_q_angles,
+            swa_history=decode_swa_history,
+            swa_history_rows=decode_swa_history_rows,
             v41_compute_mode=config.v41_compute_mode,
             v41_heads_per_block=config.v41_heads_per_block
             if query.cache_format == "deepseek_v41"
@@ -609,7 +642,11 @@ def _fake_mxfp8_wo_out(query: SparseMlaQuery, device: torch.device) -> _FakeMxfp
 
 
 def _lower_prefill_launch(
-    query: SparseMlaQuery, config: SparseMlaConfig, ordinal: int
+    query: SparseMlaQuery,
+    config: SparseMlaConfig,
+    ordinal: int,
+    *,
+    sm_count: int | None = None,
 ) -> tuple[object, ...]:
     """Compile and retain every MG head partition for a single-pass route."""
     from b12x.attention._shared.mla.prefill import run_unified_prefill
@@ -644,6 +681,7 @@ def _lower_prefill_launch(
         q_angles = (
             _fake((query.query_rows, 64), dtype=torch.float32, device=device)
             if query.q_angles_present
+            and (not query.fused_mxfp8_wo or _fused_mxfp8_wo_q_angles_supported(query))
             else None
         )
         mxfp8_kw: dict[str, object] = {}
@@ -743,6 +781,8 @@ def _lower_prefill_launch(
             swa32_pipe=bool(config.swa32_pipe),
             h24_mid_out=binding.scratch.h24_mid_out,
             h24_mid_lse=binding.scratch.h24_mid_lse,
+            planned_q_rows=query.query_rows,
+            sm_count=sm_count,
             **mxfp8_kw,
         )
     if not isinstance(retained, tuple) or any(
@@ -828,13 +868,20 @@ class _CompressedSparseMlaPrograms:
         )
 
 
-def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
-    del config_payload
+def _compressed_sparse_mla_pdl_key(
+    query_payload, config_payload, ordinal, sm_count=None
+):
+    del config_payload, sm_count
     mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
     is_prefill = mode in ("extend", "verify", "draft_extend")
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=False
+        ),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
         )
@@ -844,17 +891,23 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
 
 
 @program_cache(scope="preparation", context_key=_compressed_sparse_mla_pdl_key)
-def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
+def compile_compressed_sparse_mla(
+    query_payload, config_payload, ordinal, sm_count=None
+):
     """Compile and retain the selected native decode or MG prefill launchers."""
     query = SparseMlaQuery(**dict(query_payload))
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
-    if query.compute_mode != "auto":
+    if query.compute_mode != "auto" or query.swa_history_present:
         from b12x.preparation.device import detect_device
 
         device_identity = detect_device(torch.device("cuda", ordinal)).identity
         TUNING.validate_config(query, config, device_identity)
-    launch = _lower_launch(query, config, ordinal)
+    launch = (
+        _lower_launch(query, config, ordinal)
+        if sm_count is None
+        else _lower_launch(query, config, ordinal, sm_count=sm_count)
+    )
     mapper = _lower_indexed_mapper(query, config, ordinal)
     programs = _CompressedSparseMlaPrograms(launch, mapper)
     if not programs.__b12x_programs__:
@@ -870,15 +923,42 @@ class _PreparedCompressedSparseMla:
     launch: object
     mapper: object | None
     h24_split_arrive: torch.Tensor | None = None
+    sm_count: int | None = None
+
+    def _h24_prefill_launch(self) -> object | None:
+        from b12x.attention._shared.mla.h24_prefill import H24PrefillLaunch
+
+        if isinstance(self.launch, H24PrefillLaunch):
+            return self.launch
+        if (
+            isinstance(self.launch, tuple)
+            and len(self.launch) == 1
+            and isinstance(self.launch[0], H24PrefillLaunch)
+        ):
+            return self.launch[0]
+        return None
 
     @property
     def uses_q_angles(self) -> bool:
-        return bool(
-            self.query.q_angles_present
-            and (
+        if not self.query.q_angles_present:
+            return False
+        if self.query.fused_mxfp8_wo:
+            h24_launch = self._h24_prefill_launch()
+            return bool(
                 self.config.single_pass
-                or bool(getattr(self.launch, "h24_q_rope", False))
+                and h24_launch is not None
+                and h24_launch.fuse_rope
             )
+        return bool(
+            self.config.single_pass or bool(getattr(self.launch, "h24_q_rope", False))
+        )
+
+    @property
+    def uses_swa_history(self) -> bool:
+        return bool(
+            self.query.swa_history_present
+            and not self.config.single_pass
+            and bool(getattr(self.launch, "h24_split_swa", False))
         )
 
     @property
@@ -896,12 +976,122 @@ class _PreparedCompressedSparseMla:
     def scratch_specs(self):
         return self.scratch_plan.scratch_specs()
 
+    def _validate_single_pass_index_widths(
+        self, binding: B12XCompressedSparseMLABinding
+    ) -> None:
+        if not self.config.single_pass:
+            return
+        if int(binding.swa_indices.shape[1]) != self.query.swa_width:
+            raise ValueError(
+                "compressed MLA single-pass swa_indices width "
+                f"{int(binding.swa_indices.shape[1])} must match prepared "
+                f"swa_width {self.query.swa_width}"
+            )
+        if (
+            bool(binding.indexed_indices is not None)
+            != self.query.indexed_cache_present
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices presence differs from the prepared plan"
+            )
+        if (
+            self.query.indexed_cache_present
+            and int(binding.indexed_indices.shape[1]) != self.query.indexed_width
+        ):
+            raise ValueError(
+                "compressed MLA single-pass indexed_indices width "
+                f"{int(binding.indexed_indices.shape[1])} must match prepared "
+                f"indexed_width {self.query.indexed_width}"
+            )
+
+    @staticmethod
+    def _validate_retained_angles(
+        angles: torch.Tensor, *, rows: int, name: str
+    ) -> None:
+        if angles.dtype != torch.float32:
+            raise TypeError(
+                f"compressed MLA {name} must be float32, got {angles.dtype}"
+            )
+        if angles.ndim == 3 and tuple(angles.shape) == (rows, 2, 32):
+            if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+                64,
+                32,
+                1,
+            ):
+                raise ValueError(
+                    f"compressed MLA retained {name} must be contiguous with "
+                    f"shape ({rows}, 2, 32) and stride (64, 32, 1), got "
+                    f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+                )
+            from torch._subclasses.fake_tensor import FakeTensor
+
+            if (
+                angles.numel()
+                and not (
+                    isinstance(angles, FakeTensor)
+                    or getattr(angles, "is_meta", False)
+                    or hasattr(angles, "fake_mode")
+                )
+                and int(angles.data_ptr()) % 16 != 0
+            ):
+                raise ValueError(
+                    f"compressed MLA retained {name} requires 16-byte aligned storage"
+                )
+            return
+        if angles.ndim != 2 or tuple(angles.shape) != (rows, 64):
+            raise ValueError(
+                f"compressed MLA retained {name} must have shape "
+                f"({rows}, 64) or ({rows}, 2, 32), got {tuple(angles.shape)}"
+            )
+        if not angles.is_contiguous() or tuple(int(s) for s in angles.stride()) != (
+            64,
+            1,
+        ):
+            raise ValueError(
+                f"compressed MLA retained {name} must be contiguous with "
+                f"shape ({rows}, 64) and stride (64, 1), got "
+                f"shape {tuple(angles.shape)} and stride {tuple(angles.stride())}"
+            )
+        from torch._subclasses.fake_tensor import FakeTensor
+
+        if (
+            angles.numel()
+            and not (
+                isinstance(angles, FakeTensor)
+                or getattr(angles, "is_meta", False)
+                or hasattr(angles, "fake_mode")
+            )
+            and int(angles.data_ptr()) % 16 != 0
+        ):
+            raise ValueError(
+                f"compressed MLA retained {name} requires 16-byte aligned storage"
+            )
+
+    def _validate_q_angles(self, q_angles: torch.Tensor | None, *, rows: int) -> None:
+        if q_angles is None or not self.uses_q_angles:
+            return
+        self._validate_retained_angles(q_angles, rows=rows, name="q_angles")
+
     def bind_for_preparation(self, **kwargs) -> B12XCompressedSparseMLABinding:
+        raw_q = kwargs.get("q")
+        raw_q_angles = kwargs.get("q_angles")
+        if (
+            self.query.fused_mxfp8_wo
+            and not self.uses_q_angles
+            and raw_q_angles is not None
+        ):
+            raise ValueError(
+                "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+            )
+        if raw_q is not None and raw_q_angles is not None:
+            self._validate_q_angles(raw_q_angles, rows=int(raw_q.shape[0]))
         binding = self.scratch_plan.bind(**kwargs)
         if binding.q.numel() and _alignment(binding.q) < self.query.q_alignment:
             raise ValueError(
                 "compressed MLA Q alignment differs from the prepared plan"
             )
+        self._validate_single_pass_index_widths(binding)
+        self._validate_q_angles(binding.q_angles, rows=int(binding.q.shape[0]))
         return binding
 
     def bind(self, plan: Plan, **kwargs) -> B12XCompressedSparseMLABinding:
@@ -913,6 +1103,7 @@ class _PreparedCompressedSparseMla:
             compressed_sparse_mla_decode_forward,
         )
 
+        self._validate_single_pass_index_widths(binding)
         kwargs.setdefault("swa_page_size", self.query.swa_page_size)
         if self.query.indexed_cache_present:
             kwargs.setdefault("indexed_page_size", self.query.indexed_page_size)
@@ -1004,6 +1195,12 @@ class _PreparedCompressedSparseMla:
                     raise ValueError(
                         "compressed MLA fused MXFP8 inv-RoPE plan requires out_mxfp8_values and out_mxfp8_scale_mma"
                     )
+                if inv_rope_angles is not None:
+                    self._validate_retained_angles(
+                        inv_rope_angles,
+                        rows=int(binding.q.shape[0]),
+                        name="inv_rope_angles",
+                    )
             elif out_mxfp8_values is not None or out_mxfp8_scale_mma is not None:
                 raise ValueError(
                     "out_mxfp8_values/out_mxfp8_scale_mma require a plan declared with mxfp8_inv_rope_heads_per_group"
@@ -1032,17 +1229,58 @@ class _PreparedCompressedSparseMla:
                 "compressed MLA indexed page size differs from the prepared plan"
             )
         q_angles = kwargs.pop("q_angles", None)
+        bound_q_angles = getattr(binding, "q_angles", None)
         if q_angles is None:
-            q_angles = getattr(binding, "q_angles", None)
+            q_angles = bound_q_angles
         if self.uses_q_angles:
             if q_angles is None:
                 raise ValueError(
                     "compressed MLA fused Q-RoPE plan requires q_angles at run time"
                 )
+            self._validate_q_angles(q_angles, rows=int(binding.q.shape[0]))
         else:
+            if self.query.fused_mxfp8_wo and (
+                q_angles is not None or bound_q_angles is not None
+            ):
+                raise ValueError(
+                    "fused MLA->MXFP8 WO output does not support fused Q-RoPE (q_angles)"
+                )
             q_angles = None
-            if getattr(binding, "q_angles", None) is not None:
+            if bound_q_angles is not None:
                 binding = replace(binding, q_angles=None)
+        if self.query.fused_mxfp8_wo:
+            wo_scale_rows = getattr(mxfp8_wo_out, "scale_rows", None)
+            wo_scale_mma = getattr(mxfp8_wo_out, "scale_mma", None)
+            if wo_scale_rows is None:
+                raise ValueError(
+                    "prepared fused MLA->MXFP8 WO plan requires mxfp8_wo_out.scale_rows"
+                )
+            if isinstance(wo_scale_rows, torch.Tensor) and isinstance(
+                wo_scale_mma, torch.Tensor
+            ):
+                from b12x.attention._shared.mla.prefill_mg import (
+                    _require_disjoint_storage,
+                )
+
+                _require_disjoint_storage(
+                    "mxfp8_wo_out.scale_rows",
+                    wo_scale_rows,
+                    "mxfp8_wo_out.scale_mma",
+                    wo_scale_mma,
+                )
+        swa_history = kwargs.pop("swa_history", None)
+        swa_history_rows = kwargs.pop("swa_history_rows", None)
+        if self.uses_swa_history:
+            if swa_history is None or swa_history_rows is None:
+                raise ValueError(
+                    "compressed MLA split-SWA plan requires swa_history and "
+                    "swa_history_rows at run time"
+                )
+        elif swa_history is not None or swa_history_rows is not None:
+            raise ValueError(
+                "swa_history and swa_history_rows require a plan declared with "
+                "swa_history_present=True"
+            )
         if self.h24_split_arrive is not None and kwargs.get("split_arrive") is None:
             kwargs["split_arrive"] = self.h24_split_arrive
         caller_mxfp8_heads_per_group = kwargs.pop("mxfp8_heads_per_group", None)
@@ -1063,10 +1301,13 @@ class _PreparedCompressedSparseMla:
             mapper_launcher=self.mapper,
             cache_format=self.query.cache_format,
             q_angles=q_angles,
+            swa_history=swa_history,
+            swa_history_rows=swa_history_rows,
             out_mxfp8_values=out_mxfp8_values,
             out_mxfp8_scale_mma=out_mxfp8_scale_mma,
             inv_rope_angles=inv_rope_angles,
             mxfp8_heads_per_group=mxfp8_heads_per_group,
+            sm_count=self.sm_count,
             **kwargs,
         )
 
@@ -1094,6 +1335,8 @@ def plan(
         )
 
     def compile_jobs(config, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
         return (
@@ -1102,6 +1345,7 @@ def plan(
                 payload,
                 contract.encode_config(config),
                 CompileJob.DEVICE_ORDINAL,
+                resolve_active_sm_count(device),
             ),
         )
 
@@ -1109,15 +1353,19 @@ def plan(
         return MemoryRequirements(scratch=scratch_plan(config, device).scratch_specs())
 
     def materialize(selection, device):
+        from b12x.attention._shared.mla.prefill import resolve_active_sm_count
+
         # Resolve process-local executable owners only after the pool has made
         # their artifacts available.  The returned launch is the sole runtime
         # dispatcher; program keys are never used as an execution surrogate.
         payload = contract.encode_query(query)
         del payload["autotune_effort"]
+        sm_count = resolve_active_sm_count(device)
         programs = compile_compressed_sparse_mla(
             payload,
             contract.encode_config(selection.config),
             device.ordinal,
+            sm_count,
         )
         load_programs(programs)
         h24_split_arrive = None
@@ -1144,6 +1392,7 @@ def plan(
                 launch=programs.launch,
                 mapper=programs.mapper,
                 h24_split_arrive=h24_split_arrive,
+                sm_count=sm_count,
             ),
             programs,
         )

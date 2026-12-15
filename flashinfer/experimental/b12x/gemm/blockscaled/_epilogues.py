@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace as _dc_replace
 from types import MappingProxyType
@@ -12,6 +11,7 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
@@ -26,7 +26,7 @@ from b12x._lib.quant.mxfp8_rows import (
     swiglu_mxfp8_rows_quant_launch_options,
 )
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import cuda_stream_to_int, get_num_sm
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 from b12x.preparation import (
     BackendConfig,
@@ -39,13 +39,14 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import custom_plan, require_prepared
 
+from ._a16 import _stream_context as _cuda_stream_context
 from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
-from ._preparation import _pad_activation_scale_rows
 
 SUPPORTS_DENSE_RESIDUAL_EPILOGUE = True
 SUPPORTS_DENSE_ROPE_EPILOGUE = True
 SUPPORTS_K_ALIGNMENT_64 = True
 SUPPORTS_SWIGLU_QUANTIZE_ROWS = True
+SUPPORTS_SWIGLU_QUANT_MTAIL_127 = True
 
 SWIGLU_DOWN_COMPONENT = "gemm.blockscaled_swiglu_down"
 
@@ -70,26 +71,62 @@ def should_pack_unpadded_k64(in_features: int, device) -> bool:
     return cc in ((12, 0), (12, 1))
 
 
-def _cuda_stream_context(stream, device: torch.device):
-    if stream is None:
-        return contextlib.nullcontext()
-    if isinstance(stream, torch.cuda.Stream):
-        return torch.cuda.stream(stream)
-    if isinstance(stream, int) and device.type == "cuda":
-        return torch.cuda.stream(torch.cuda.ExternalStream(stream, device=device))
-    return contextlib.nullcontext()
-
-
 def _stream_to_int(stream) -> int | None:
-    if stream is None:
-        return None
-    if hasattr(stream, "cuda_stream"):
-        return int(stream.cuda_stream)
-    return int(stream)
+    return cuda_stream_to_int(stream)
+
+
+def _validate_quantized_epilogue_inputs(
+    state,
+    source: torch.Tensor,
+    workspace: torch.Tensor,
+    *live_operands: torch.Tensor,
+) -> bool:
+    q = state.query
+    rows = int(source.shape[0])
+    src_align = 16 if q.source_aligned else 2
+    if (
+        state.config.mode != "quantized"
+        or state.config.fuse_swiglu
+        or q.recipe != "mxfp8"
+        or state.offsets is None
+        or "quantize" not in state.programs
+        or rows <= 0
+        or rows > q.num_tokens
+        or source.shape[1] != q.in_features
+        or source.data_ptr() % src_align != 0
+        or workspace.device != source.device
+        or workspace.dtype != torch.uint8
+        or workspace.ndim != 1
+        or not workspace.is_contiguous()
+        or workspace.data_ptr() % 16 != 0
+        or workspace.numel() < state.required_workspace
+        or _tensors_overlap(workspace, source)
+    ):
+        return False
+    return not any(_tensors_overlap(workspace, operand) for operand in live_operands)
 
 
 def _scale_mma_view_from_physical(scale_mma_base: torch.Tensor) -> torch.Tensor:
     return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or not a.numel() or not b.numel():
+        return False
+    a_ptr = a.data_ptr()
+    a_elem = a.element_size()
+    a_min = sum((d - 1) * s for d, s in zip(a.shape, a.stride()) if s < 0)
+    a_max = sum((d - 1) * s for d, s in zip(a.shape, a.stride()) if s > 0)
+    a_lo = a_ptr + a_min * a_elem
+    a_hi = a_ptr + (a_max + 1) * a_elem
+
+    b_ptr = b.data_ptr()
+    b_elem = b.element_size()
+    b_min = sum((d - 1) * s for d, s in zip(b.shape, b.stride()) if s < 0)
+    b_max = sum((d - 1) * s for d, s in zip(b.shape, b.stride()) if s > 0)
+    b_lo = b_ptr + b_min * b_elem
+    b_hi = b_ptr + (b_max + 1) * b_elem
+    return a_lo < b_hi and b_lo < a_hi
 
 
 def _angles_valid_for_dense_rope(
@@ -316,16 +353,11 @@ def run_quantized_dense_rope(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-    q = state.query
-    if (
-        state.config.mode != "quantized"
-        or q.recipe != "mxfp8"
-        or state.offsets is None
-        or "quantize" not in state.programs
-        or rows > q.num_tokens
-        or workspace.numel() < state.required_workspace
+    if not _validate_quantized_epilogue_inputs(
+        state, source, workspace, weight_values, weight_scales, output, angles
     ):
         return False
+    q = state.query
     import triton
 
     sf_start, alpha_start, _, _ = state.offsets
@@ -334,9 +366,15 @@ def run_quantized_dense_rope(
     scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
     packed_scales = workspace[sf_start : sf_start + scale_size]
     alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
-    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
-    with _cuda_stream_context(stream, source.device):
-        state.programs["quantize"][grid](
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    stream_int = _stream_to_int(stream)
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
+        state.programs["quantize"](
             source,
             packed_values,
             packed_scales,
@@ -344,33 +382,17 @@ def run_quantized_dense_rope(
             alpha,
             alpha,
             rows,
-            q.in_features,
-            stored_k,
-            False,
-            False,
-            32,
-            16,
-            state.config.fuse_swiglu,
-            _pad_activation_scale_rows(q, rope_runner.lowering),
-            q.swiglu_limit,
-            q.round_silu,
         )
-    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
-    sfb = (
-        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
-        if weight_scales.ndim != 6
-        else weight_scales.view(torch.float8_e8m0fnu)
-    )
-    rope_runner.runner(
-        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
-        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
-        sfa_tensor_gpu=sfa,
-        sfb_tensor_gpu=sfb,
-        c_tensor_gpu=output.view(rows, q.out_features, 1),
-        alpha_tensor_gpu=rope_runner.alpha_one,
-        stream_int=_stream_to_int(stream),
-        rope_cos_sin_gpu=angles,
-    )
+        rope_runner.runner(
+            a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+            b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+            sfa_tensor_gpu=sfa,
+            sfb_tensor_gpu=sfb,
+            c_tensor_gpu=output.view(rows, q.out_features, 1),
+            alpha_tensor_gpu=rope_runner.alpha_one,
+            stream_int=stream_int,
+            rope_cos_sin_gpu=angles,
+        )
     return True
 
 
@@ -444,16 +466,11 @@ def run_quantized_dense_residual(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-    q = state.query
-    if (
-        state.config.mode != "quantized"
-        or q.recipe != "mxfp8"
-        or state.offsets is None
-        or "quantize" not in state.programs
-        or rows > q.num_tokens
-        or workspace.numel() < state.required_workspace
+    if not _validate_quantized_epilogue_inputs(
+        state, source, workspace, weight_values, weight_scales, output, residual
     ):
         return False
+    q = state.query
     import triton
 
     sf_start, alpha_start, _, _ = state.offsets
@@ -462,9 +479,15 @@ def run_quantized_dense_residual(
     scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
     packed_scales = workspace[sf_start : sf_start + scale_size]
     alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
-    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
-    with _cuda_stream_context(stream, source.device):
-        state.programs["quantize"][grid](
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    stream_int = _stream_to_int(stream)
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
+        state.programs["quantize"](
             source,
             packed_values,
             packed_scales,
@@ -472,33 +495,17 @@ def run_quantized_dense_residual(
             alpha,
             alpha,
             rows,
-            q.in_features,
-            stored_k,
-            False,
-            False,
-            32,
-            16,
-            state.config.fuse_swiglu,
-            _pad_activation_scale_rows(q, residual_runner.lowering),
-            q.swiglu_limit,
-            q.round_silu,
         )
-    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
-    sfb = (
-        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
-        if weight_scales.ndim != 6
-        else weight_scales.view(torch.float8_e8m0fnu)
-    )
-    residual_runner.runner(
-        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
-        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
-        sfa_tensor_gpu=sfa,
-        sfb_tensor_gpu=sfb,
-        c_tensor_gpu=output.view(rows, q.out_features, 1),
-        alpha_tensor_gpu=residual_runner.alpha_one,
-        stream_int=_stream_to_int(stream),
-        residual_gpu=residual.view(rows, q.out_features, 1),
-    )
+        residual_runner.runner(
+            a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+            b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+            sfa_tensor_gpu=sfa,
+            sfb_tensor_gpu=sfb,
+            c_tensor_gpu=output.view(rows, q.out_features, 1),
+            alpha_tensor_gpu=residual_runner.alpha_one,
+            stream_int=stream_int,
+            residual_gpu=residual.view(rows, q.out_features, 1),
+        )
     return True
 
 
@@ -587,12 +594,18 @@ _SWIGLU_DOWN_TACTIC_SPECS: dict[str, tuple[tuple[int, int], int]] = {
     "cutedsl_128x128_k64_raster": ((128, 128), 64),
     "cutedsl_128x256_k64": ((128, 256), 64),
     "cutedsl_128x256_k64_raster": ((128, 256), 64),
+    "cutedsl_128x256_k64_raster_dp": ((128, 256), 64),
     "cutedsl_128x64_k128": ((128, 64), 128),
     "cutedsl_64x128_k128": ((64, 128), 128),
 }
 _SWIGLU_DOWN_RASTER_TACTICS: frozenset[str] = frozenset(
-    {"cutedsl_128x128_k64_raster", "cutedsl_128x256_k64_raster"}
+    {
+        "cutedsl_128x128_k64_raster",
+        "cutedsl_128x256_k64_raster",
+        "cutedsl_128x256_k64_raster_dp",
+    }
 )
+_SWIGLU_DOWN_DP_TACTICS: frozenset[str] = frozenset({"cutedsl_128x256_k64_raster_dp"})
 _SWIGLU_DOWN_ALL_TACTICS: tuple[str, ...] = (
     "cutedsl",
     *_SWIGLU_DOWN_TACTIC_SPECS.keys(),
@@ -630,7 +643,9 @@ def swiglu_down_streamk_bytes(
     tactic: str = "cutedsl_128x256_k64",
 ) -> int:
     """Return extra Stream-K workspace bytes required when ``tactic`` uses 128x256."""
-    if not _swiglu_down_uses_128x256(rows, out_features, padded_k, sm_count, tactic):
+    if tactic in _SWIGLU_DOWN_DP_TACTICS or not _swiglu_down_uses_128x256(
+        rows, out_features, padded_k, sm_count, tactic
+    ):
         return 0
     try:
         from ..._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
@@ -770,6 +785,38 @@ def _validate_swiglu_down_query(query, _device) -> None:
         raise TypeError("SwiGLUDownQuery.write_scale_rows must be a bool")
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    return cap == (12, 1)
+
+
+def _default_swiglu_down_config(query: SwiGLUDownQuery, device=None) -> BackendConfig:
+    if (
+        _is_sm121(device)
+        and not query.residual_capable
+        and 1536 <= query.rows <= 8192
+        and 12288 <= query.padded_k <= 24576
+        and 2048 <= query.out_features <= 8192
+        and query.padded_k % 128 == 0
+    ):
+        # On SM121 (48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), large non-residual
+        # dense MLP down-projections (12288 <= padded_k <= 24576,
+        # 2048 <= out_features <= 8192, 1536 <= rows <= 8192) exceed L2
+        # capacity and reload activations under the default 64x128/128x128
+        # plans. Selecting the data-parallel rasterized 128x256 BK64 tactic
+        # halves A-tile reloads across N with 0 B Stream-K scratch, avoiding
+        # LPDDR5X partial-write regressions on high-remainder 48-SM tile grids.
+        # Keep residual_capable=True on "cutedsl" so compile_swiglu_down
+        # builds fused dense_residual and preserves in-place output/residual
+        # aliasing.
+        return BackendConfig(backend="cutedsl_128x256_k64_raster_dp")
+    return BackendConfig(backend="cutedsl")
+
+
 def _validate_swiglu_down_config(query, config, _device) -> None:
     if not isinstance(
         config, BackendConfig
@@ -786,10 +833,10 @@ SWIGLU_DOWN_CONTRACT = TuningContract(
     encode_query=lambda query: {f.name: getattr(query, f.name) for f in fields(query)},
     encode_config=asdict,
     decode_config=lambda payload: BackendConfig(**dict(payload)),
-    default_config=lambda _query, _device: BackendConfig(backend="cutedsl"),
+    default_config=_default_swiglu_down_config,
     validate_query=_validate_swiglu_down_query,
     validate_config=_validate_swiglu_down_config,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     knobs=(
         Knob(
             name="backend",
@@ -814,6 +861,76 @@ def _can_fuse_residual(residual: torch.Tensor, output: torch.Tensor) -> bool:
         and residual.shape == output.shape
         and residual.device == output.device
     )
+
+
+def _is_exact_inplace_alias(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` map every logical index to the exact same bytes."""
+    return (
+        a.is_contiguous()
+        and b.is_contiguous()
+        and a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.data_ptr() == b.data_ptr()
+    )
+
+
+def _contiguous_overlaps_row_strided_2d(
+    contig_span: tuple[int, int], strided: torch.Tensor
+) -> bool | None:
+    """Exact byte overlap between a contiguous span and a positive row-strided 2D view."""
+    if (
+        strided.ndim != 2
+        or strided.shape[0] <= 1
+        or strided.stride(1) != 1
+        or strided.stride(0) <= strided.shape[1]
+    ):
+        return None
+    elem = strided.element_size()
+    row_bytes = strided.shape[1] * elem
+    step = strided.stride(0) * elem
+    base = strided.data_ptr()
+    c_start, c_end = contig_span
+    first_row = max(0, (c_start - row_bytes - base) // step + 1)
+    last_row = min(strided.shape[0] - 1, (c_end - 1 - base) // step)
+    return first_row <= last_row
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    if a is b:
+        return True
+
+    def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+        min_off = 0
+        max_off = 0
+        for size, stride in zip(tensor.shape, tensor.stride()):
+            if size > 1:
+                delta = (size - 1) * stride
+                if delta < 0:
+                    min_off += delta
+                else:
+                    max_off += delta
+        elem = tensor.element_size()
+        ptr = tensor.data_ptr()
+        return ptr + min_off * elem, ptr + (max_off + 1) * elem
+
+    a_span = _byte_span(a)
+    b_span = _byte_span(b)
+    if not (a_span[0] < b_span[1] and b_span[0] < a_span[1]):
+        return False
+    if a.is_contiguous():
+        exact = _contiguous_overlaps_row_strided_2d(a_span, b)
+        if exact is not None:
+            return exact
+    if b.is_contiguous():
+        exact = _contiguous_overlaps_row_strided_2d(b_span, a)
+        if exact is not None:
+            return exact
+    # For general non-contiguous views whose bounding byte spans intersect,
+    # reject conservatively rather than risking a data race.
+    return True
 
 
 @dataclass(frozen=True)
@@ -841,6 +958,8 @@ class SwiGLUDownState:
         stream=None,
         streamk_workspace: torch.Tensor | None = None,
     ) -> None:
+        if not output.is_contiguous():
+            raise ValueError("SwiGLUDownState.run requires a contiguous output tensor")
         rows = int(gate_up.shape[0])
         k = self.query.padded_k
         n = self.query.out_features
@@ -870,6 +989,22 @@ class SwiGLUDownState:
                 if scale_rows is None or scale_rows.shape == (1, 1)
                 else scale_rows
             )
+        can_fuse_residual = (
+            residual is not None
+            and self.dense_residual is not None
+            and _can_fuse_residual(residual, output)
+        )
+        if residual is not None and _tensors_overlap(output, residual):
+            if not _is_exact_inplace_alias(residual, output):
+                raise ValueError(
+                    "SwiGLUDown overlapping output and residual buffers must either "
+                    "be disjoint or exact element-for-element in-place aliases"
+                )
+            if not can_fuse_residual:
+                raise ValueError(
+                    "SwiGLUDown in-place residual requires a fused dense_residual "
+                    "kernel; pass a distinct output buffer or a non-128x256 backend"
+                )
         dense_sk_kwargs = (
             {"streamk_workspace_gpu": streamk_workspace}
             if (self.uses_128x256 and streamk_workspace is not None)
@@ -883,9 +1018,7 @@ class SwiGLUDownState:
                 scale_mma.view(-1),
             )
             if residual is not None:
-                if self.dense_residual is None or not _can_fuse_residual(
-                    residual, output
-                ):
+                if not can_fuse_residual:
                     self.dense(
                         a_tensor_gpu=values.view(rows, k, 1),
                         b_tensor_gpu=weight_values.view(n, k, 1),
@@ -921,7 +1054,17 @@ class SwiGLUDownState:
             )
 
 
-@program_cache(scope="preparation")
+def _swiglu_down_pdl_context_key(
+    query_payload: dict[str, object],
+    device_ordinal: int,
+    sm_count: int,
+    tactic: str = "cutedsl",
+) -> tuple[bool]:
+    del query_payload, sm_count, tactic
+    return (prefill_128x256_pdl_enabled(int(device_ordinal)),)
+
+
+@program_cache(scope="preparation", context_key=_swiglu_down_pdl_context_key)
 def compile_swiglu_down(
     query_payload: dict[str, object],
     device_ordinal: int,
@@ -987,7 +1130,29 @@ def compile_swiglu_down(
             "b_tile_major": False,
             "alpha_is_one": True,
             "device_ordinal": ordinal,
+            "prefill_streamk": False if tactic in _SWIGLU_DOWN_DP_TACTICS else None,
         }
+        if common["prefill_streamk"] is None and default_plan.mma_tiler_mn == (
+            128,
+            256,
+        ):
+            from b12x._lib.dense_gemm._prefill_128x256 import (
+                streamk_should_auto_enable,
+            )
+            from b12x._lib.dense_gemm.config import _prefill_128x256_streamk_enabled
+
+            common["prefill_streamk"] = (
+                _prefill_128x256_streamk_enabled()
+                and streamk_should_auto_enable(
+                    query.rows,
+                    query.out_features,
+                    1,
+                    query.padded_k,
+                    sm_count,
+                    tile_m=default_plan.mma_tiler_mn[0],
+                    tile_n=default_plan.mma_tiler_mn[1],
+                )
+            )
         dense = _get_compiled_dense_gemm(**common)
         dense_residual = None
         if (

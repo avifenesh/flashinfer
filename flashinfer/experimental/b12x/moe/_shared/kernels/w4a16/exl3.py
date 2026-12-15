@@ -73,6 +73,10 @@ def prepare_exl3_moe_weights(
 
     manifest = layer.manifest
     device = torch.device(device)
+    if manifest.codebook == "mul1" and manifest.hadamard.intermediate_hadamard:
+        raise ValueError(
+            "EXL3 MUL1 checkpoints do not support intermediate_hadamard transforms"
+        )
     if manifest.rates.structure == RATE_STRUCTURE_UNIFORM:
         from b12x.moe.fused_moe.trellis import prepare_trellis_weights
 
@@ -91,6 +95,9 @@ def prepare_exl3_moe_weights(
                 (128, 128, 128, 128)
                 if manifest.hadamard.intermediate_hadamard and manifest.rates.bits == 2
                 else (64, 256, 64, 256)
+                if layer.local_intermediate_size % 256 == 0
+                and manifest.geometry.hidden_size % 256 == 0
+                else (64, 128, 64, 128)
             ),
             dummy_scale=dummy_scale,
             workspace=workspace,
@@ -221,6 +228,8 @@ def _prepare_exl3_pair_extent(
         w2 = torch.cat(down, dim=0).reshape(-1)
         fc1_pair_modes: torch.Tensor = fc1_modes.contiguous()
         fc2_pair_modes: torch.Tensor = fc2_modes.contiguous()
+        fc1_cpu_descriptors: torch.Tensor | None = None
+        fc2_cpu_descriptors: torch.Tensor | None = None
     else:
         # Compact gap-free pools with per-expert descriptors, matching the
         # fused kernel's P33_P43 addressing.
@@ -232,14 +241,16 @@ def _prepare_exl3_pair_extent(
             offsets = torch.zeros_like(lengths)
             offsets[1:] = torch.cumsum(lengths[:-1], dim=0)
             modes = (codes == high_code).to(torch.int64)
-            descriptors = ((offsets << 1) | modes).to(device)
-            return offsets, descriptors
+            cpu_descriptors = ((offsets << 1) | modes).contiguous()
+            with torch.inference_mode(False):
+                descriptors = cpu_descriptors.to(device).clone()
+            return cpu_descriptors, descriptors
 
         gate = _restore(fc1_codes, 0, fc1=True)
         up = _restore(fc1_codes, 1, fc1=True)
         down = _restore(fc2_codes, 2, fc1=False)
-        _, fc1_descriptors = _compact(fc1_codes, gate)
-        _, fc2_descriptors = _compact(fc2_codes, down)
+        fc1_cpu_descriptors, fc1_descriptors = _compact(fc1_codes, gate)
+        fc2_cpu_descriptors, fc2_descriptors = _compact(fc2_codes, down)
         w13 = torch.cat([torch.cat(gate, dim=1), torch.cat(up, dim=1)]).reshape(-1)
         w2 = torch.cat(down, dim=1).reshape(-1)
         fc1_pair_modes = fc1_descriptors.contiguous()
@@ -270,6 +281,8 @@ def _prepare_exl3_pair_extent(
         fc1_pair_modes=fc1_pair_modes,
         fc2_pair_modes=fc2_pair_modes,
         intermediate_hadamard=manifest.hadamard.intermediate_hadamard,
+        fc1_cpu_descriptors=fc1_cpu_descriptors,
+        fc2_cpu_descriptors=fc2_cpu_descriptors,
     )
 
 

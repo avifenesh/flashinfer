@@ -101,9 +101,18 @@ defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
 non-A4-prefill workloads (`routed_rows <= 16 * num_experts`, `num_tokens <= 32`,
-and `num_tokens >= 8` or `num_tokens >= 2` with `hidden_size >= 4096`), and to
+and `num_tokens >= 8`, `num_tokens >= 2` with `hidden_size >= 4096`, or BF16
+with `2048 <= hidden_size <= 7168` and `320 <= intermediate_size <= 2048` (or
+`intermediate_size == 256` at `num_tokens >= 4`)), and to
 `w4a16_small_m_occupancy=2` for narrow experts (`intermediate_size <= 512`) at
-`num_tokens <= 2`. Across the remaining eligible CSF paths on SM121, untuned
+`num_tokens <= 2`. For gated BF16 packed NVFP4 `m8` non-A4-prefill decode with
+`2048 <= hidden_size <= 4096` (`hidden_size % 256 == 0`) and unpinned
+occupancy, SM121 also defaults to packed 256-thread `(128, 128, 64, 256)` tiles
+(`w4a16_block_size_m=8`, `w4a16_pipeline_stages=3`,
+`w4a16_small_m_occupancy=2`) for half-tile shards
+(`intermediate_size % 128 == 64`, `320 <= intermediate_size <= 704`,
+`4 <= num_tokens <= 32`) and for `intermediate_size == 256` at
+`16 <= num_tokens <= 32`. Across the remaining eligible CSF paths on SM121, untuned
 defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `w4a16_small_m_occupancy=1`) through `128 * num_experts` routed rows from
 `num_tokens >= 16` on explicit A4-prefill plans (`a4_prefill=True`) or
@@ -125,6 +134,15 @@ expanded scale output footprint (`min(routes, num_experts)` experts) is at most
 `64 <= routes <= min(num_experts // 2, 192)` default to `direct_routes=True`
 (with `bitmap_routes=False`), which also enables fused route packing
 (`csf_route_pack`) on packed W4A16 plans with `csf_inline_scales=False`.
+For eligible non-CSF gated `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
+`_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate),
+untuned defaults select grouped `dynamic` `dynamic_tile_m=128` for non-compact
+BF16 decode (`1 <= num_tokens <= 4`, `intermediate_size >= 256`), non-compact
+prefill (`num_tokens >= 128`, `routed_rows >= 12 * num_experts`, capped at
+`num_tokens <= 2048` for `num_experts == 256, intermediate_size == 1024, silu`),
+and compact-N64 prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
+`routed_rows >= 8 * num_experts`), keeping `micro`, `M16`, `M32`, and `M64`
+reachable in `TUNING.choices`.
 
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.

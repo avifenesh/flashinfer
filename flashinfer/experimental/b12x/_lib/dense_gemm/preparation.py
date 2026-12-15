@@ -28,6 +28,7 @@
 
 """Dense GEMM tensor and launch preparation."""
 
+from collections.abc import Mapping
 from typing import Callable
 from typing import Literal
 from typing import Optional
@@ -44,6 +45,7 @@ import torch
 import triton
 
 from b12x._lib.compile_plan import load_programs
+from b12x._lib.dense_gemm._prefill_128x256 import prefill_128x256_pdl_enabled
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one, _empty_dense_gemm_output
 from b12x._lib.dense_gemm.compile import (
     _cutlass_cos_sin_dtype,
@@ -64,9 +66,12 @@ from b12x._lib.dense_gemm.config import (
 )
 from b12x._lib.dense_gemm.execution import _dense_split_storage, _expand_packed_mxfp6_ab
 from b12x._lib.dense_gemm.policy import (
+    _infer_explicit_tile_swap_ab,
     _select_default_dense_gemm_plan,
     _select_fp4_tile_k,
     _select_mxfp8_tile_k,
+    _select_swapped_output_storage,
+    _supports_dense_swap_ab,
     _validate_mxfp8_bk64_plan,
 )
 from b12x._lib.dense_gemm.reductions import (
@@ -480,6 +485,14 @@ def _lower_dense_gemm(
         swap_ab = False
     c_row_stride_bytes = n * c_cutlass_dtype.width // 8
     output_requires_swapped_store = (m > 1 or l > 1) and c_row_stride_bytes % 16 != 0
+    supports_swap_ab = _supports_dense_swap_ab(
+        l=l,
+        ab_dtype=ab_dtype,
+        sf_vec_size=sf_vec_size,
+        is_mxfp8=is_mxfp8,
+        block_fp8=block_fp8,
+        k=k,
+    )
     use_default_mma_tiler = mma_tiler_mn is None
     use_default_output_storage = mma_tiler_mn is None and swap_ab is None
     if mma_tiler_mn is None or load_path is None or swap_ab is None:
@@ -494,10 +507,13 @@ def _lower_dense_gemm(
             plain_fp8=plain_fp8,
             allow_fp4_swap=ab_dtype != "float4_e2m1fn" or sf_vec_size == 16,
             expected_m=expected_m,
-            select_swapped_output_storage=(
-                use_default_output_storage
-                and l == 1
-                and (n < 64 or output_requires_swapped_store)
+            select_swapped_output_storage=_select_swapped_output_storage(
+                use_default_output_storage=use_default_output_storage,
+                supports_swap_ab=supports_swap_ab,
+                output_requires_swapped_store=output_requires_swapped_store,
+                is_mxfp8=is_mxfp8,
+                block_fp8=block_fp8,
+                n=n,
             ),
             batch=l,
         )
@@ -509,7 +525,11 @@ def _lower_dense_gemm(
             if use_default_mma_tiler:
                 swap_ab = default_plan.swap_ab
             else:
-                swap_ab = default_plan.swap_ab if mma_tiler_mn[1] < 64 else False
+                swap_ab = _infer_explicit_tile_swap_ab(
+                    mma_tiler_mn,
+                    supports_swap_ab=supports_swap_ab,
+                    output_requires_swapped_store=output_requires_swapped_store,
+                )
     assert load_path is not None
     assert swap_ab is not None
     if ab_dtype == "float4_e2m1fn" and _tile_k_override is None:
@@ -545,6 +565,10 @@ def _lower_dense_gemm(
     ):
         tile_k = 128
     if is_mxfp8 and swap_ab:
+        if _tile_k_override is not None and _tile_k_override != 128:
+            raise ValueError(
+                f"swapped MXFP8 dense_gemm requires tile_k=128, got {_tile_k_override}"
+            )
         # BK64 packed-scale staging requires the weight operand to remain in
         # the unswapped 128-row slot. Swapped storage therefore uses BK128.
         tile_k = 128
@@ -725,7 +749,7 @@ def _lower_dense_gemm(
                 and allow_bf16_atomic_reduction
             ),
             large_m_unroll=policy.large_m_unroll,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _split_k_slices_override == 1,
         )
     if _large_m_unroll_override is not None:
         if not is_mxfp8 or is_mxfp6:
@@ -739,7 +763,7 @@ def _lower_dense_gemm(
             split_k_slices=policy.split_k_slices,
             split_k_atomic_bf16=policy.split_k_atomic_bf16,
             large_m_unroll=_large_m_unroll_override,
-            preserve_raster=policy.preserve_raster,
+            preserve_raster=policy.preserve_raster and _large_m_unroll_override,
         )
     if _preserve_raster_override is not None:
         if not is_mxfp8 or is_mxfp6 or block_fp8 or plain_fp8:
@@ -916,7 +940,14 @@ def resolve_prefill_128x256_flags(
     return use_sk, use_241
 
 
-@program_cache(scope="preparation")
+def _dense_lowering_pdl_context_key(payload, device_ordinal):
+    tiler = payload.get("mma_tiler_mn") if isinstance(payload, Mapping) else None
+    if tiler is not None and tuple(tiler) != (128, 256):
+        return ()
+    return (prefill_128x256_pdl_enabled(device_ordinal),)
+
+
+@program_cache(scope="preparation", context_key=_dense_lowering_pdl_context_key)
 def _compile_dense_lowering(payload, device_ordinal):
     """Compile exact production launchers from metadata, without tensor storage."""
     p = _DenseLowering.from_dict(payload)
@@ -981,6 +1012,7 @@ def _compile_dense_lowering(payload, device_ordinal):
                 split_k_all_m=p.split_k_all_m,
                 prefill_streamk=use_sk,
                 prefill_atom_241=use_241,
+                device_ordinal=device_ordinal,
             )
         programs = {"gemm": gemm}
         if split and not atomic:
@@ -1435,7 +1467,7 @@ def _lower_dense_gemm_fused_quant_a(
 @program_cache(scope="preparation")
 def _compile_dense_fused_quant_lowering(payload, device_ordinal):
     p = _DenseFusedQuantLowering.from_dict(payload)
-    one_m = (p.expected_m if p.expected_m is not None else p.m) == 1
+    one_m = p.policy.use_m1_non_tma
     split = p.policy.split_k_slices > 1
     partials = split and not p.policy.split_k_atomic_bf16
     with torch.cuda.device(device_ordinal):

@@ -18,6 +18,7 @@ from b12x.preparation import (
     current_plan,
 )
 from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
+from b12x.moe._shared.trellis_codebooks import normalize_trellis_bits
 from ._tuning import TUNING, TrellisConfig, TrellisQuery
 
 _INTERNAL_C_TMPS = weakref.WeakValueDictionary()
@@ -61,7 +62,7 @@ def query_from_weight(
         compute_dtype=_dtype_name(weight.params_dtype),
         output_dtype=dtype,
         codebook=str(weight.trellis_codebook),
-        bits=int(weight.trellis_bits),
+        bits=normalize_trellis_bits(weight.trellis_bits),
         weight_layout=layout,
         pair_kind=pair_kind,
         rate_axis=rate_axis,
@@ -127,7 +128,9 @@ def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -
 
 
 def _lut_memory(query: TrellisQuery, device) -> PersistentMemory | None:
-    if query.codebook == "mcg":
+    from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
+
+    if not codebook_requires_lut(query.codebook):
         return None
     resolved = torch.device("cuda", device.ordinal)
     if query.codebook == "lut_e4m3":
@@ -370,9 +373,11 @@ def plan(
         else:
             scratch = c_tmp
         launch = _W4A16GemmLaunch(kernel=programs["gemm"], c_tmp=scratch)
+        from b12x.moe._shared.trellis_codebooks import codebook_requires_lut
+
         lut = (
             None
-            if query.codebook == "mcg"
+            if not codebook_requires_lut(query.codebook)
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
         return _TrellisExecutionState(
