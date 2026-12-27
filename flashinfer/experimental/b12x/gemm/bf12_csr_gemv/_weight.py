@@ -936,8 +936,8 @@ class BF12CSRWeight:
     CSR outlier arrays store elements whose BF16 exponent is not in ``exp_lut[:15]``
     (excluding ``+0.0``, which decodes directly from ``code == 15, sm == 0``):
 
-    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets
-    - ``csr_col_val``: ``uint32 [nnz]`` packed as ``(bf16_bits << 16) | col_idx``
+    - ``csr_row_ptr``: ``int32 [N + 1]`` row offsets, with ``0 <= csr_row_ptr[-1] <= csr_col_val.numel()``
+    - ``csr_col_val``: ``uint32 [cap_nnz]`` packed as ``(bf16_bits << 16) | col_idx`` in the active prefix ``[:csr_row_ptr[-1]]``; trailing padding ``[csr_row_ptr[-1]:]`` (used for cross-rank TP shape parity) must be all zero
     """
 
     packed_dense: torch.Tensor
@@ -1027,6 +1027,7 @@ class BF12CSRWeight:
 
     @property
     def nnz(self) -> int:
+        """Allocated ``csr_col_val`` entry capacity (``>= csr_row_ptr[-1]`` when zero-padded)."""
         return int(self.csr_col_val.numel())
 
     @property

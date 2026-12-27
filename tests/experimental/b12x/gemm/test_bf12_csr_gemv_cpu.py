@@ -729,7 +729,6 @@ def test_bf12_csr_zero_padded_trailing_capacity_cpu() -> None:
         )
 
 
-
 @pytest.mark.parametrize("warps_per_n", [1, 2, 3, 6, 8, 12, 24, 32])
 @pytest.mark.parametrize("row_nnz", [0, 1, 5, 24, 25, 140])
 def test_distributed_csr_striding_partitions_row_exactly_once(
