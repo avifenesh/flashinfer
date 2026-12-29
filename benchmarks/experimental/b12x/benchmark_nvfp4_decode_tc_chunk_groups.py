@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import itertools
 
 import torch
@@ -100,6 +100,13 @@ def _parse_args() -> argparse.Namespace:
         choices=("native", "csf"),
         default="native",
         help="Prepared block-scale storage.",
+    )
+    parser.add_argument(
+        "-k",
+        dest="top_k",
+        type=int,
+        default=None,
+        help="Override the routed experts per token of every shape.",
     )
     parser.add_argument(
         "-r",
@@ -369,6 +376,8 @@ def main() -> None:
     print(header)
     for shape_name in args.shapes:
         shape = SHAPES[shape_name]
+        if args.top_k is not None:
+            shape = replace(shape, top_k=args.top_k)
         experts = _make_experts(shape, args.scales, device)
         for m, routes in itertools.product(args.tokens, args.routes):
             gen = torch.Generator(device=device).manual_seed(4321 + m)
@@ -405,7 +414,7 @@ def main() -> None:
                     )
                 arms.append(
                     _Arm(
-                        f"cg{cg}",
+                        f"cg{cg}i" if inline else f"cg{cg}",
                         experts,
                         inputs,
                         MoeDecodeConfig(

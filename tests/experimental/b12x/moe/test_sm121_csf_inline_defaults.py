@@ -219,6 +219,45 @@ def test_sm121_nvfp4_csf_decode_defaults_to_inline_dynamic_past_l2() -> None:
         assert _assert_contract_fast(native, SM121).nvfp4_decode_tc is True
 
 
+def test_sm121_nvfp4_csf_decode_small_top_k_keeps_decode_tc() -> None:
+    # Up to 32 routed rows dynamic would route directly, without grouping rows by
+    # expert, so nvfp4_decode_tc stays the default even past twice the L2.
+    for h, inter, k, m, inline in (
+        (7168, 2048, 1, 32, True),
+        (7168, 2048, 2, 10, True),
+        (7168, 2048, 2, 16, True),
+        (7168, 2048, 4, 8, True),
+        # Routed scale planes that fit in L2 stay expanded.
+        (7168, 2048, 1, 8, False),
+        (6144, 1024, 2, 8, False),
+    ):
+        q = _make_query(
+            quant_mode="nvfp4",
+            num_experts=256,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=k,
+            num_tokens=m,
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.nvfp4_decode_tc is True
+        assert cfg.csf_inline_scales is inline
+
+    # One more routed token group switches to grouped inline dynamic.
+    q = _make_query(
+        quant_mode="nvfp4",
+        num_experts=256,
+        hidden_size=7168,
+        intermediate_size=2048,
+        top_k=4,
+        num_tokens=9,
+    )
+    cfg = _assert_reachable_and_off_singleton(q, SM121)
+    assert cfg.backend == "dynamic"
+    assert cfg.dynamic_route_mode == "grouped"
+    assert cfg.csf_inline_scales is True
+
+
 def test_sm121_nvfp4_dynamic_csf_and_m32_promotion_boundaries() -> None:
     # Non-decode-tc shape (I=320 % 128 != 0): dynamic M16 inlines from M >= 8.
     q_m7 = _make_query(

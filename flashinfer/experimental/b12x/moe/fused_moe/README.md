@@ -161,8 +161,8 @@ defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
 above the applicable inline cutoff—`128 * num_experts` for L2-resident scale
 planes or `256 * num_experts` for L2-spilling M128 scale planes). Untuned SM121
 NVFP4 CSF decode selects inline `dynamic` instead of `nvfp4_decode_tc` from
-`num_tokens >= 8` once the routed scale planes reach twice device L2 and the
-whole expanded table exceeds it. On SM121 `dynamic` NVFP4 grouped
+`num_tokens >= 8` and more than 32 routed rows once the routed scale planes reach
+twice device L2 and the whole expanded table exceeds it. On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted

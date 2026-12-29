@@ -4125,12 +4125,15 @@ def _sm121_nvfp4_csf_dynamic_band(
     twice the L2 and the expert table does not fit in it. Routes that repeat
     across an 8-token block touch fewer experts and can still favor
     ``nvfp4_decode_tc`` near that bound; routing is unknown at plan time.
+    Direct routing is excluded: it does not group rows by expert, so rows that
+    share an expert each read and decode its weights again.
     """
     if (
         device is None
         or not query.csf_inline_scales
         or not query.csf_inline_scales_versioned
         or query.num_tokens < 8
+        or query.routed_rows <= _DIRECT_ROUTING_MAX_ROUTED_ROWS
         or query.routed_rows > 16 * query.num_experts
     ):
         return False
