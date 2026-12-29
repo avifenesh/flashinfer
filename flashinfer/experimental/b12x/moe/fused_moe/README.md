@@ -145,8 +145,9 @@ defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 `num_tokens >= 33` on hybrid plans (`a4_prefill=None`); standard packed W4A16
 through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `num_tokens >= 16` (MXFP4 `fp4_e8m0_k32`); `micro` `nvfp4_decode_tc` with
-`intermediate_size >= 1024` and `hidden_size >= 7168` (`num_tokens >= 1`) or
-`hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
+`intermediate_size >= 1024` and `hidden_size >= 7168` or `hidden_size >= 6144`
+(`num_tokens >= 8`) when the routed scale planes (`routed_rows` times the
+expanded scale bytes of one expert) exceed device L2; `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 `routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
 (`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` through
@@ -158,7 +159,10 @@ eligible on SM121 via explicit config override or tuning, while untuned SM121
 defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
 (and gated activations engage `csf_inline_phase2=True` at `num_tokens >= 3072`
 above the applicable inline cutoff—`128 * num_experts` for L2-resident scale
-planes or `256 * num_experts` for L2-spilling M128 scale planes). On SM121 `dynamic` NVFP4 grouped
+planes or `256 * num_experts` for L2-spilling M128 scale planes). Untuned SM121
+NVFP4 CSF decode selects inline `dynamic` instead of `nvfp4_decode_tc` from
+`num_tokens >= 8` once the routed scale planes reach twice device L2 and the
+whole expanded table exceeds it. On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted

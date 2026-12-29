@@ -39,6 +39,7 @@ from b12x._lib.utils.device import (
     effective_cooperative_sms,
     get_active_sm_count,
 )
+from b12x._lib.utils.l2 import resolve_l2_cache_bytes
 from b12x._lib.utils.pointers import make_ptr
 from cutlass.cutlass_dsl import Int32
 from b12x.moe._shared.routing import (
@@ -4106,6 +4107,38 @@ _CURRENT_DISPATCH_STAGE: str | None = None
 _DIRECT_MICRO_SHAPE_ATTR = "_b12x_direct_micro_shape"
 
 
+def _nvfp4_routed_scale_bytes(query: MoeDecodeQuery) -> tuple[int, int]:
+    """Return gated NVFP4 expanded block-scale bytes for the routed rows, counted
+    without expert reuse, and for the whole expert table."""
+    per_expert = 3 * query.intermediate_size * query.hidden_size // 16
+    return query.routed_rows * per_expert, query.num_experts * per_expert
+
+
+def _sm121_nvfp4_csf_dynamic_band(
+    query: MoeDecodeQuery, device: DeviceIdentity | None
+) -> bool:
+    """Whether SM121 CSF decode defaults to dynamic with inline scales.
+
+    ``nvfp4_decode_tc`` either expands CSF scales first or decodes them inline
+    for each 8-token chunk. Cold-L2 GB10 replays measured both behind inline
+    ``dynamic`` on random and skewed routes once the routed scale planes reach
+    twice the L2 and the expert table does not fit in it. Routes that repeat
+    across an 8-token block touch fewer experts and can still favor
+    ``nvfp4_decode_tc`` near that bound; routing is unknown at plan time.
+    """
+    if (
+        device is None
+        or not query.csf_inline_scales
+        or not query.csf_inline_scales_versioned
+        or query.num_tokens < 8
+        or query.routed_rows > 16 * query.num_experts
+    ):
+        return False
+    l2_bytes = resolve_l2_cache_bytes(device, compute_capability=(12, 1))
+    routed_bytes, table_bytes = _nvfp4_routed_scale_bytes(query)
+    return routed_bytes >= 2 * l2_bytes and table_bytes > l2_bytes
+
+
 def _sm120_nvfp4_decode_tc_default_band(query: MoeDecodeQuery) -> bool:
     return (
         query.routed_rows <= _SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROUTED_ROWS
@@ -4820,6 +4853,9 @@ def _heuristic_moe_decode_config(
             _sm120_nvfp4_decode_tc_default_band(query)
             if capability == (12, 0)
             else query.num_tokens <= 32
+            and not (
+                backend == "dynamic" and _sm121_nvfp4_csf_dynamic_band(query, device)
+            )
         )
         and _get_micro_dynamic_cutover_pairs(query.quant_mode) != 0
         and query.controls.get("dynamic_tile_mn") is None

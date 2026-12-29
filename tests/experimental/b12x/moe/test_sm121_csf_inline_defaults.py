@@ -123,9 +123,10 @@ def _assert_reachable_and_off_singleton(
 
 
 def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
-    # Wide experts with H >= 7168, I >= 1024 (DeepSeek-V4.1, Kimi) inline from M=1.
+    # Wide experts with H >= 7168, I >= 1024 (DeepSeek-V4.1, Kimi) keep expanded
+    # scales while the routed scale planes fit in L2 and inline once they spill.
     for h, inter, e in ((7168, 2048, 256), (7168, 1024, 384)):
-        for m in (1, 4, 16, 32):
+        for m, inline in ((1, False), (4, True)):
             q = _make_query(
                 quant_mode="nvfp4",
                 num_experts=e,
@@ -137,20 +138,13 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
             cfg = _assert_reachable_and_off_singleton(q, SM121)
             assert cfg.backend == "micro"
             assert cfg.nvfp4_decode_tc is True
-            assert cfg.csf_inline_scales is True
-            # Expanded alternative remains reachable (zero pruning).
+            assert cfg.csf_inline_scales is inline
+            # The other scale mode remains reachable (zero pruning).
             default_choices = [c for _, c in TUNING.choices(q, SM121)]
-            assert replace(cfg, csf_inline_scales=False) in default_choices
+            assert replace(cfg, csf_inline_scales=not inline) in default_choices
 
-    # GLM-5.3 (H=6144, I=1024) stays expanded below M=8 and inlines at M >= 8.
-    for m, expected in (
-        (1, False),
-        (4, False),
-        (7, False),
-        (8, True),
-        (16, True),
-        (32, True),
-    ):
+    # GLM-5.3 (H=6144, I=1024) stays expanded below M=8.
+    for m in (1, 4, 7):
         q = _make_query(
             quant_mode="nvfp4",
             num_experts=256,
@@ -161,14 +155,14 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
         )
         cfg = _assert_contract_fast(q, SM121)
         assert cfg.nvfp4_decode_tc is True
-        assert cfg.csf_inline_scales is expected
+        assert cfg.csf_inline_scales is False
 
     # Smaller experts stay on expanded scales where active scales fit in L2.
     for e, h, inter, k, m in (
         (256, 2048, 512, 8, 16),
         (512, 2560, 512, 10, 16),
-        (128, 4096, 1024, 8, 16),
-        (256, 7168, 512, 8, 16),
+        (128, 2048, 1024, 8, 15),
+        (40, 1536, 1024, 8, 32),
     ):
         q = _make_query(
             quant_mode="nvfp4",
@@ -193,6 +187,36 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
         csf_inline_scales_versioned=False,
     )
     assert _assert_contract_fast(q_unver, SM121).csf_inline_scales is False
+
+
+def test_sm121_nvfp4_csf_decode_defaults_to_inline_dynamic_past_l2() -> None:
+    # Routed scale planes at or above twice the 24 MiB L2 select inline dynamic.
+    for e, h, inter, k, m in (
+        (256, 7168, 2048, 8, 8),
+        (256, 6144, 1024, 8, 8),
+        (256, 6144, 1024, 8, 32),
+        (128, 4096, 768, 8, 12),
+        (128, 2048, 1024, 8, 16),
+        (256, 2560, 512, 8, 32),
+    ):
+        q = _make_query(
+            quant_mode="nvfp4",
+            num_experts=e,
+            hidden_size=h,
+            intermediate_size=inter,
+            top_k=k,
+            num_tokens=m,
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == 16
+        assert cfg.nvfp4_decode_tc is False
+        assert cfg.csf_inline_scales is True
+        # nvfp4_decode_tc remains a tuning candidate.
+        assert any(c.nvfp4_decode_tc for _, c in TUNING.choices(q, SM121))
+        # Checkpoints without CSF scales keep nvfp4_decode_tc.
+        native = replace(q, csf_inline_scales=False, csf_inline_scales_versioned=False)
+        assert _assert_contract_fast(native, SM121).nvfp4_decode_tc is True
 
 
 def test_sm121_nvfp4_dynamic_csf_and_m32_promotion_boundaries() -> None:
