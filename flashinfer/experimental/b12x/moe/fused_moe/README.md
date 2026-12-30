@@ -171,6 +171,13 @@ The backend selector runs first. At eight tokens, micro-eligible shapes with
 `nvfp4_decode_tc` even above the scale threshold. At `top_k=8` they reach
 the 64-row dynamic boundary.
 
+For non-deterministic token output in this band, grouped M16 uses the Triton
+route planner at the capacities in `_SM121_CSF_TRITON_TOKENS`. The table
+covers GB10 shapes where Triton reduced median latency on random, Zipf and
+`spec_block8` routes in both the original sweep and a second sweep with
+fresh seeds. Other capacities keep the internal planner. Both planners
+remain tuning candidates where supported.
+
 Routes that repeat within eight-token blocks (`spec_block8`) can keep the
 active scales in L2 even when the estimate exceeds it. For workloads with
 this pattern, tune on representative routes before graph capture.
