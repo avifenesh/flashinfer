@@ -4108,9 +4108,10 @@ _DIRECT_MICRO_SHAPE_ATTR = "_b12x_direct_micro_shape"
 
 
 def _nvfp4_routed_scale_bytes(query: MoeDecodeQuery) -> tuple[int, int]:
-    """Return gated NVFP4 expanded block-scale bytes for the routed rows, counted
+    """Return NVFP4 expanded block-scale bytes for the routed rows, counted
     without expert reuse, and for the whole expert table."""
-    per_expert = 3 * query.intermediate_size * query.hidden_size // 16
+    w1_rows = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    per_expert = (w1_rows + query.intermediate_size) * query.hidden_size // 16
     return query.routed_rows * per_expert, query.num_experts * per_expert
 
 
@@ -4125,6 +4126,8 @@ def _sm121_nvfp4_csf_dynamic_band(
     twice the L2 and the expert table does not fit in it. Routes that repeat
     across an 8-token block touch fewer experts and can still favor
     ``nvfp4_decode_tc`` near that bound; routing is unknown at plan time.
+    The caller requires the dynamic backend. Micro-eligible eight-token
+    shapes with 40, 48 or 56 routed rows still use ``nvfp4_decode_tc``.
     Direct routing is excluded: it does not group rows by expert, so rows that
     share an expert each read and decode its weights again.
     """

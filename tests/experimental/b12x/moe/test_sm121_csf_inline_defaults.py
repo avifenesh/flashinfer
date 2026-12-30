@@ -189,10 +189,36 @@ def test_sm121_nvfp4_decode_tc_csf_boundaries() -> None:
     assert _assert_contract_fast(q_unver, SM121).csf_inline_scales is False
 
 
+def test_nvfp4_routed_scale_bytes_accounts_for_activation() -> None:
+    from b12x.moe.fused_moe._impl import _nvfp4_routed_scale_bytes
+
+    q = _make_query(num_tokens=8, top_k=6, hidden_size=6144, intermediate_size=1024)
+    for activation, planes in (("silu", 3), ("clamped_relu2", 2)):
+        per_expert = planes * 6144 * 1024 // 16
+        assert _nvfp4_routed_scale_bytes(replace(q, activation=activation)) == (
+            48 * per_expert,
+            256 * per_expert,
+        )
+
+
+def test_sm121_nvfp4_csf_decode_micro_boundary() -> None:
+    # All four cases exceed twice L2, including 54 MiB for k=6.
+    for k, inter in ((5, 2048), (6, 1024), (7, 1024), (8, 1024)):
+        q = _make_query(
+            num_tokens=8, top_k=k, hidden_size=6144, intermediate_size=inter
+        )
+        cfg = _assert_reachable_and_off_singleton(q, SM121)
+        assert cfg.backend == ("micro" if k < 8 else "dynamic")
+        assert cfg.nvfp4_decode_tc == (k < 8)
+        assert cfg.csf_inline_scales is True
+
+
 def test_sm121_nvfp4_csf_decode_defaults_to_inline_dynamic_past_l2() -> None:
     # Routed scale planes at or above twice the 24 MiB L2 select inline dynamic.
     for e, h, inter, k, m in (
         (256, 7168, 2048, 8, 8),
+        (256, 7168, 1024, 4, 16),
+        (288, 4096, 1024, 8, 8),
         (256, 6144, 1024, 8, 8),
         (256, 6144, 1024, 8, 32),
         (128, 4096, 768, 8, 12),
@@ -212,8 +238,16 @@ def test_sm121_nvfp4_csf_decode_defaults_to_inline_dynamic_past_l2() -> None:
         assert cfg.dynamic_tile_m == 16
         assert cfg.nvfp4_decode_tc is False
         assert cfg.csf_inline_scales is True
-        # nvfp4_decode_tc remains a tuning candidate.
-        assert any(c.nvfp4_decode_tc for _, c in TUNING.choices(q, SM121))
+        # Tuning on correlated routes can recover the previous default,
+        # including its scale layout, without changing the untuned path.
+        previous = MoeDecodeConfig(
+            backend="micro",
+            route_planner="internal",
+            max_active_clusters=None,
+            nvfp4_decode_tc=True,
+            csf_inline_scales=h >= 6144,
+        )
+        assert previous in [c for _, c in TUNING.choices(q, SM121)]
         # Checkpoints without CSF scales keep nvfp4_decode_tc.
         native = replace(q, csf_inline_scales=False, csf_inline_scales_versioned=False)
         assert _assert_contract_fast(native, SM121).nvfp4_decode_tc is True

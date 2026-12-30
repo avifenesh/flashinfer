@@ -160,9 +160,24 @@ defaults engage Phase-2-only `csf_inline_phase2=True` at `num_tokens >= 24`
 (and gated activations engage `csf_inline_phase2=True` at `num_tokens >= 3072`
 above the applicable inline cutoff—`128 * num_experts` for L2-resident scale
 planes or `256 * num_experts` for L2-spilling M128 scale planes). Untuned SM121
-NVFP4 CSF decode selects inline `dynamic` instead of `nvfp4_decode_tc` from
-`num_tokens >= 8` and more than 32 routed rows once the routed scale planes reach
-twice device L2 and the whole expanded table exceeds it. On SM121 `dynamic` NVFP4 grouped
+NVFP4 CSF decode can keep the grouped `dynamic` backend with inline scales
+instead of switching to `nvfp4_decode_tc`. This requires 8 to 32 tokens, more
+than 32 routed rows and at most 16 routed rows per expert on average. The
+routed scale footprint (counting each route separately) must reach twice
+device L2 and the whole expanded table must exceed L2.
+
+The backend selector runs first. At eight tokens, micro-eligible shapes with
+`hidden_size <= 6144` and `top_k` of 5, 6 or 7 (40, 48 or 56 rows) keep
+`nvfp4_decode_tc` even above the scale threshold. At `top_k=8` they reach
+the 64-row dynamic boundary.
+
+Routes that repeat within eight-token blocks (`spec_block8`) can keep the
+active scales in L2 even when the estimate exceeds it. For workloads with
+this pattern, tune on representative routes before graph capture.
+`nvfp4_decode_tc` remains a candidate. A prepared plan cannot distinguish
+different routing distributions at the same capacity during replay.
+
+On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
